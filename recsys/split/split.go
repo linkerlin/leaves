@@ -29,7 +29,7 @@ func (c TimeConfig) Validate() error {
 		if t.IsZero() {
 			return fmt.Errorf("split: %s is zero", name)
 		}
-		if t.Location() != time.UTC {
+		if _, off := t.Zone(); off != 0 {
 			return fmt.Errorf("split: %s must be UTC", name)
 		}
 	}
@@ -70,16 +70,77 @@ func SuggestTimeConfig(events []contract.InteractionEvent) (TimeConfig, error) {
 	}
 	ts := make([]time.Time, len(events))
 	for i := range events {
+		if events[i].OccurredAt.IsZero() {
+			return TimeConfig{}, fmt.Errorf("split: event[%d] occurred_at is zero", i)
+		}
+		if _, off := events[i].OccurredAt.Zone(); off != 0 {
+			return TimeConfig{}, fmt.Errorf("split: event[%d] occurred_at must be UTC", i)
+		}
 		ts[i] = events[i].OccurredAt
 	}
 	sort.Slice(ts, func(i, j int) bool { return ts[i].Before(ts[j]) })
+
+	uniq := make([]time.Time, 0, len(ts))
+	for _, t := range ts {
+		if len(uniq) == 0 || !t.Equal(uniq[len(uniq)-1]) {
+			uniq = append(uniq, t)
+		}
+	}
+	if len(uniq) < 3 {
+		return TimeConfig{}, fmt.Errorf("split: need >=3 distinct timestamps (got %d in %s..%s)", len(uniq), ts[0], ts[len(ts)-1])
+	}
+
 	at := func(p float64) time.Time { return ts[int(p*float64(len(ts)-1))] }
-	trainEnd := at(0.70)
-	return TimeConfig{
+	p70 := at(0.70)
+	p85 := at(0.85)
+
+	// Pick valIdx in [1, len(uniq)-2] and testIdx in [valIdx+1, len(uniq)-1] so all three subsets are non-empty.
+	valIdx := sort.Search(len(uniq), func(i int) bool { return uniq[i].After(p70) })
+	if valIdx < 1 {
+		valIdx = 1
+	}
+	if valIdx > len(uniq)-2 {
+		valIdx = len(uniq) - 2
+	}
+	testIdx := sort.Search(len(uniq), func(i int) bool { return uniq[i].After(p85) })
+	if testIdx <= valIdx {
+		testIdx = valIdx + 1
+	}
+	if testIdx > len(uniq)-1 {
+		testIdx = len(uniq) - 1
+	}
+
+	prevTrain := uniq[valIdx-1]
+	valStart := uniq[valIdx]
+	gap1 := valStart.Sub(prevTrain)
+	var trainEnd time.Time
+	switch {
+	case gap1 >= 2*time.Millisecond:
+		trainEnd = prevTrain.Add(time.Millisecond)
+	case gap1 >= 2*time.Nanosecond:
+		trainEnd = prevTrain.Add(gap1 / 2)
+	default:
+		// 1ns separation: shift valStart past one quarantine point if possible.
+		if valIdx+1 < testIdx {
+			trainEnd = valStart
+			valStart = uniq[valIdx+1]
+		} else if valIdx-1 >= 1 {
+			trainEnd = prevTrain
+		} else {
+			return TimeConfig{}, fmt.Errorf("split: timestamps lack sub-nanosecond room between %s and %s", prevTrain, valStart)
+		}
+	}
+	testStart := uniq[testIdx]
+
+	cfg := TimeConfig{
 		TrainEnd:  trainEnd,
-		ValStart:  trainEnd.Add(time.Millisecond),
-		TestStart: at(0.85).Add(time.Millisecond),
-	}, nil
+		ValStart:  valStart,
+		TestStart: testStart,
+	}
+	if err := cfg.Validate(); err != nil {
+		return TimeConfig{}, fmt.Errorf("split: timestamps collapsed (%s..%s): %w", ts[0], ts[len(ts)-1], err)
+	}
+	return cfg, nil
 }
 
 // CheckLeakage 断言训练事件全部早于 evalStart（as-of 因果门禁）。

@@ -44,12 +44,13 @@ func lgbForestIR(name string, nFeat, nGroups int, trees []tree.TreeIR, average b
 		wd[i] = 1
 	}
 	return &tree.ForestIR{
-		NumFeatures:     nFeat,
-		NumOutputGroups: nGroups,
-		Trees:           trees,
-		WeightDrop:      wd,
-		AverageOutput:   average,
-		Name:            name,
+		NumFeatures:       nFeat,
+		NumOutputGroups:   nGroups,
+		Trees:             trees,
+		WeightDrop:        wd,
+		AverageOutput:     average,
+		SparseMissingZero: true,
+		Name:              name,
 	}
 }
 
@@ -139,10 +140,14 @@ func ParseLightGBMTextReader(reader *bufio.Reader) (*LightGBMLoadResult, error) 
 		trees = append(trees, *pt.toIR())
 	}
 	nFeat := 0
-	if maxFeatureIdx > 0 {
+	if maxFeatureIdx >= 0 {
 		nFeat = maxFeatureIdx + 1
 	}
-	return lgbResult(name, nFeat, nClasses, trees, average, objective), nil
+	res := lgbResult(name, nFeat, nClasses, trees, average, objective)
+	if err := tree.ValidateForestIR(res.IR.Forest); err != nil {
+		return nil, fmt.Errorf("lightgbm text: %w", err)
+	}
+	return res, nil
 }
 
 func lgbObjectiveName(objectiveStr string) string {
@@ -273,6 +278,11 @@ func lgbTreeFromReader(reader *bufio.Reader) (lgbParsedTree, error) {
 		}
 	}
 
+	if len(leftChilds) < numNodes || len(rightChilds) < numNodes ||
+		len(decisionTypes) < numNodes || len(splitFeatures) < numNodes || len(thresholds) < numNodes {
+		return t, fmt.Errorf("lgb tree arrays shorter than numNodes=%d", numNodes)
+	}
+
 	createNumericalNode := func(idx int32) (tree.LgNodeData, error) {
 		var node tree.LgNodeData
 		missingType, err := lgbConvertMissingType(decisionTypes[idx])
@@ -302,10 +312,20 @@ func lgbTreeFromReader(reader *bufio.Reader) (lgbParsedTree, error) {
 		if err != nil {
 			return node, err
 		}
+		if thresholds[idx] < 0 {
+			return node, fmt.Errorf("negative categorical index %v", thresholds[idx])
+		}
 		catIdx := uint32(thresholds[idx])
+		if int(catIdx)+1 >= len(catBoundaries) {
+			return node, fmt.Errorf("categorical index %d out of bounds (boundaries=%d)", catIdx, len(catBoundaries))
+		}
+		bStart, bEnd := catBoundaries[catIdx], catBoundaries[catIdx+1]
+		if bEnd < bStart || int(bEnd) > len(catThresholds) {
+			return node, fmt.Errorf("categorical boundary [%d:%d] out of range (len=%d)", bStart, bEnd, len(catThresholds))
+		}
 		catType := uint8(0)
-		bitsetSize := catBoundaries[catIdx+1] - catBoundaries[catIdx]
-		thresholdSlice := catThresholds[catBoundaries[catIdx]:catBoundaries[catIdx+1]]
+		bitsetSize := bEnd - bStart
+		thresholdSlice := catThresholds[bStart:bEnd]
 		nBits := util.NumberOfSetBits(thresholdSlice)
 		if nBits == 0 {
 			return node, fmt.Errorf("no bits set")
@@ -317,7 +337,7 @@ func lgbTreeFromReader(reader *bufio.Reader) (lgbParsedTree, error) {
 			catIdx = i
 			catType = lgbFlagCatOneHot
 		} else if bitsetSize == 1 {
-			catIdx = catThresholds[catBoundaries[catIdx]]
+			catIdx = catThresholds[bStart]
 			catType = lgbFlagCatSmall
 		} else {
 			catIdx = uint32(len(t.catBoundaries) - 1)
@@ -338,6 +358,9 @@ func lgbTreeFromReader(reader *bufio.Reader) (lgbParsedTree, error) {
 		return node, nil
 	}
 	createNode := func(idx int32) (tree.LgNodeData, error) {
+		if int(idx) < 0 || int(idx) >= numNodes {
+			return tree.LgNodeData{}, fmt.Errorf("lgb node index %d out of range [0,%d)", idx, numNodes)
+		}
 		if decisionTypes[idx]&1 > 0 {
 			return createCategoricalNode(idx)
 		}
@@ -353,12 +376,16 @@ func lgbTreeFromReader(reader *bufio.Reader) (lgbParsedTree, error) {
 		return t, err
 	}
 	t.nodes = append(t.nodes, node)
+	visited[0] = true
 	origNodeIdxStack = append(origNodeIdxStack, 0)
 	convNodeIdxStack = append(convNodeIdxStack, 0)
 	for len(origNodeIdxStack) > 0 {
 		convIdx := convNodeIdxStack[len(convNodeIdxStack)-1]
 		if t.nodes[convIdx].Flags&lgbFlagRightLeaf == 0 {
 			origIdx := rightChilds[origNodeIdxStack[len(origNodeIdxStack)-1]]
+			if int(origIdx) < 0 || int(origIdx) >= numNodes {
+				return t, fmt.Errorf("lgb right child index %d out of range [0,%d)", origIdx, numNodes)
+			}
 			if !visited[origIdx] {
 				node, err := createNode(origIdx)
 				if err != nil {
@@ -375,6 +402,9 @@ func lgbTreeFromReader(reader *bufio.Reader) (lgbParsedTree, error) {
 		}
 		if t.nodes[convIdx].Flags&lgbFlagLeftLeaf == 0 {
 			origIdx := leftChilds[origNodeIdxStack[len(origNodeIdxStack)-1]]
+			if int(origIdx) < 0 || int(origIdx) >= numNodes {
+				return t, fmt.Errorf("lgb left child index %d out of range [0,%d)", origIdx, numNodes)
+			}
 			if !visited[origIdx] {
 				node, err := createNode(origIdx)
 				if err != nil {

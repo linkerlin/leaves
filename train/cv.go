@@ -2,6 +2,7 @@ package train
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"sort"
 	"strings"
@@ -23,8 +24,13 @@ func CrossValidate(cfg Config, dm data.Matrix, folds int) (*CVResult, error) {
 	if dm == nil {
 		return nil, fmt.Errorf("train: nil matrix")
 	}
-	if folds < 2 {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if folds == 0 {
 		folds = 5
+	} else if folds < 2 {
+		return nil, fmt.Errorf("train: folds must be >= 2 (got %d)", folds)
 	}
 	n := dm.NumRow()
 	if n < folds {
@@ -47,13 +53,9 @@ func CrossValidate(cfg Config, dm data.Matrix, folds int) (*CVResult, error) {
 			gIdx[i] = i
 		}
 		rng.Shuffle(ng, func(i, j int) { gIdx[i], gIdx[j] = gIdx[j], gIdx[i] })
-		foldSize := ng / folds
+		foldStarts := balancedFoldOffsets(ng, folds)
 		for f := 0; f < folds; f++ {
-			start := f * foldSize
-			end := start + foldSize
-			if f == folds-1 {
-				end = ng
-			}
+			start, end := foldStarts[f], foldStarts[f+1]
 			valG := append([]int(nil), gIdx[start:end]...)
 			trainG := append([]int(nil), gIdx[:start]...)
 			trainG = append(trainG, gIdx[end:]...)
@@ -80,15 +82,10 @@ func CrossValidate(cfg Config, dm data.Matrix, folds int) (*CVResult, error) {
 				indices[i] = i
 			}
 			rng.Shuffle(n, func(i, j int) { indices[i], indices[j] = indices[j], indices[i] })
-			foldSize := n / folds
+			foldStarts := balancedFoldOffsets(n, folds)
 			foldValIndices = make([][]int, folds)
 			for f := 0; f < folds; f++ {
-				start := f * foldSize
-				end := start + foldSize
-				if f == folds-1 {
-					end = n
-				}
-				foldValIndices[f] = indices[start:end]
+				foldValIndices[f] = indices[foldStarts[f]:foldStarts[f+1]]
 			}
 		}
 		for f := 0; f < folds; f++ {
@@ -135,6 +132,8 @@ func CrossValidate(cfg Config, dm data.Matrix, folds int) (*CVResult, error) {
 		learnerCfg := cfg
 		learnerCfg.EvalSet = nil
 		learnerCfg.EarlyStop = nil
+		learnerCfg.CheckpointPath = ""
+		learnerCfg.CheckpointEvery = 0
 		var foldES *EarlyStopping
 		if hasEarlyStop {
 			foldES = NewEarlyStopping(cfg.EarlyStop.Rounds, cfg.EarlyStop.Maximize)
@@ -146,31 +145,36 @@ func CrossValidate(cfg Config, dm data.Matrix, folds int) (*CVResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := learner.Fit(trainDM); err != nil {
-			return nil, err
+		fitErr := learner.Fit(trainDM)
+		if fitErr != nil {
+			_ = learner.Close()
+			return nil, fitErr
 		}
-		if hasEarlyStop {
+		if hasEarlyStop && learner.cfg.Booster != BoosterGBLinear {
 			learner.ApplyBestRound()
-			br := foldES.BestRound()
+			br := learner.BestRound()
 			if br <= 0 {
 				br = learner.BoostRounds()
 			}
 			foldBestRounds = append(foldBestRounds, br)
 		}
 		score, err := evalMetricOnSet(learner, valDM)
+		_ = learner.Close()
 		if err != nil {
 			return nil, err
 		}
 		metrics = append(metrics, score)
 	}
 
-	var sum, sq float64
-	for _, m := range metrics {
-		sum += m
-		sq += m * m
+	// Welford 数值稳定单遍均值与总体标准差。
+	var mean, m2 float64
+	for i, x := range metrics {
+		delta := x - mean
+		mean += delta / float64(i+1)
+		delta2 := x - mean
+		m2 += delta * delta2
 	}
-	mean := sum / float64(len(metrics))
-	variance := sq/float64(len(metrics)) - mean*mean
+	variance := m2 / float64(len(metrics))
 	if variance < 0 {
 		variance = 0
 	}
@@ -185,10 +189,26 @@ func CrossValidate(cfg Config, dm data.Matrix, folds int) (*CVResult, error) {
 	return &CVResult{
 		FoldMetrics:    metrics,
 		MeanMetric:     mean,
-		StdMetric:      sqrt(variance),
+		StdMetric:      math.Sqrt(variance),
 		FoldBestRounds: foldBestRounds,
 		MeanBestRound:  meanBestRound,
 	}, nil
+}
+
+func balancedFoldOffsets(total, folds int) []int {
+	offs := make([]int, folds+1)
+	base := total / folds
+	rem := total % folds
+	cur := 0
+	for f := 0; f < folds; f++ {
+		offs[f] = cur
+		cur += base
+		if f < rem {
+			cur++
+		}
+	}
+	offs[folds] = total
+	return offs
 }
 
 func isClassificationObjective(obj string) bool {
@@ -218,15 +238,4 @@ func buildStratifiedFolds(labels []float64, folds int, rng *rand.Rand) [][]int {
 		}
 	}
 	return out
-}
-
-func sqrt(x float64) float64 {
-	if x <= 0 {
-		return 0
-	}
-	z := x
-	for i := 0; i < 10; i++ {
-		z -= (z*z - x) / (2 * z)
-	}
-	return z
 }

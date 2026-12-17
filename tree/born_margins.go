@@ -78,16 +78,32 @@ func bornForestMarginsDense[B tensor.Backend](
 	}
 
 	if len(f.IterationIndptr) > 1 {
+		counts := make([]int, g)
 		for iter := 0; iter < nEstAdj; iter++ {
 			if iter+1 >= len(f.IterationIndptr) {
 				break
 			}
 			for ti := f.IterationIndptr[iter]; ti < f.IterationIndptr[iter+1]; ti++ {
 				addTree(ti, 1.0)
+				if f.AverageOutput && ti >= 0 && ti < len(f.Trees) {
+					t := &f.Trees[ti]
+					if t.OutputDim > 1 {
+						for d := 0; d < t.OutputDim && d < g; d++ {
+							counts[d]++
+						}
+					} else {
+						k := forestTreeClassIndex(f, ti)
+						if k >= 0 && k < g {
+							counts[k]++
+						}
+					}
+				}
 			}
 		}
 		if f.AverageOutput {
-			bornScaleMarginsExceptBase(f, margins, 1.0/float64(nEstAdj))
+			for i := range margins {
+				scaleExceptBasePerGroup(f, margins[i], counts)
+			}
 		}
 		return margins, nil
 	}
@@ -112,10 +128,4 @@ func bornRowSlice(vals []float64, row, cols int) []float64 {
 		end = len(vals)
 	}
 	return vals[start:end]
-}
-
-func bornScaleMarginsExceptBase(f *ForestIR, margins [][]float64, scale float64) {
-	for i := range margins {
-		scaleExceptBase(f, margins[i], scale)
-	}
 }

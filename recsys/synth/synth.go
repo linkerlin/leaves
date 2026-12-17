@@ -52,13 +52,14 @@ func Generate(cfg recsys.SmokeConfig) (Dataset, error) {
 		seen := map[string]struct{}{}
 		for e := 0; e < nEvents; e++ {
 			var it recsys.CatalogItem
+			var picked bool
 			if rng.Float64() < 0.7 {
-				it = pickItemByTag(rng, catalog, prefTag)
+				it, picked = pickItemByTag(rng, catalog, prefTag, seen)
 			} else {
-				it = catalog[rng.Intn(len(catalog))]
+				it, picked = pickItemByPop(rng, catalog, seen)
 			}
-			if _, ok := seen[it.Item]; ok {
-				continue
+			if !picked {
+				break
 			}
 			seen[it.Item] = struct{}{}
 			score := labelForItem(rng, it, prefTag)
@@ -119,17 +120,56 @@ func indexCatalog(cat []recsys.CatalogItem) map[string]recsys.CatalogItem {
 	return m
 }
 
-func pickItemByTag(rng *rand.Rand, catalog []recsys.CatalogItem, tag string) recsys.CatalogItem {
+func pickItemByPop(rng *rand.Rand, pool []recsys.CatalogItem, seen map[string]struct{}) (recsys.CatalogItem, bool) {
+	if len(pool) == 0 {
+		return recsys.CatalogItem{}, false
+	}
+	avail := make([]recsys.CatalogItem, 0, len(pool))
+	weights := make([]float64, 0, len(pool))
+	totalW := 0.0
+	for _, it := range pool {
+		if _, ok := seen[it.Item]; ok {
+			continue
+		}
+		var pop, quality float64
+		if len(it.Feats) > 0 {
+			pop = it.Feats[0]
+		}
+		if len(it.Feats) > 1 {
+			quality = it.Feats[1]
+		}
+		w := math.Exp(12.0 * (0.3*pop + 0.2*quality))
+		avail = append(avail, it)
+		weights = append(weights, w)
+		totalW += w
+	}
+	if len(avail) == 0 {
+		return recsys.CatalogItem{}, false
+	}
+	target := rng.Float64() * totalW
+	acc := 0.0
+	for i, w := range weights {
+		acc += w
+		if acc >= target {
+			return avail[i], true
+		}
+	}
+	return avail[len(avail)-1], true
+}
+
+func pickItemByTag(rng *rand.Rand, catalog []recsys.CatalogItem, tag string, seen map[string]struct{}) (recsys.CatalogItem, bool) {
 	var pool []recsys.CatalogItem
 	for _, it := range catalog {
 		if it.Tag == tag {
-			pool = append(pool, it)
+			if _, ok := seen[it.Item]; !ok {
+				pool = append(pool, it)
+			}
 		}
 	}
 	if len(pool) == 0 {
-		return catalog[rng.Intn(len(catalog))]
+		return pickItemByPop(rng, catalog, seen)
 	}
-	return pool[rng.Intn(len(pool))]
+	return pickItemByPop(rng, pool, seen)
 }
 
 func labelForItem(rng *rand.Rand, it recsys.CatalogItem, prefTag string) float64 {

@@ -13,9 +13,9 @@ func BornHistAvailable() bool { return false }
 // WebGPUHistAvailable js 无 WebGPU hist。
 func WebGPUHistAvailable() bool { return false }
 
-func scanHistGains(histG, histH []float64, sumG, sumH, lambda float64, _ Config) (int, float64) {
+func scanHistGains(histG, histH []float64, sumG, sumH []float64, lambda float64, cfg Config) (int, float64) {
 	recordGainScanPureCPU()
-	return scanHistGainsCPU(histG, histH, sumG, sumH, lambda)
+	return scanHistGainsCPUMinH(histG, histH, sumG, sumH, lambda, cfg.MinHessian)
 }
 
 // BuildHistGPU js 回退 CPU hist。

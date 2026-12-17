@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"sort"
+
+	"github.com/linkerlin/leaves/v2/util"
 )
 
 // RankFunc 排序目标：按 query group 计算 LambdaRank 梯度。
@@ -106,12 +108,76 @@ func computeLambdaRank(preds, labels, weights []float64, grad, hess []float64, o
 		grad[i] = 0
 		hess[i] = 0
 	}
+	preds = sanitizeFinitePreds(preds)
+	labels = sanitizeFiniteLabels(labels)
 
 	if opts.PairMethod == RankPairFull && !opts.ScoreNormalization && !opts.LambdaNormalization {
 		computeLambdaRankFullClassic(preds, labels, weights, grad, hess, opts)
+		finalizeRankGradHess(grad, hess)
 		return
 	}
 	computeLambdaRankXGB(preds, labels, weights, grad, hess, opts, groupIdx)
+	finalizeRankGradHess(grad, hess)
+}
+
+// sanitizeFinitePreds clamps non-finite predictions into a bounded finite range
+// without allocating on clean finite slices so ranking sorts preserve strict weak ordering.
+func sanitizeFinitePreds(preds []float64) []float64 {
+	const maxRankScore = 1e100
+	var cp []float64
+	for i, v := range preds {
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			continue
+		}
+		if cp == nil {
+			cp = make([]float64, len(preds))
+			copy(cp, preds)
+		}
+		switch {
+		case math.IsNaN(v):
+			cp[i] = 0
+		case v > 0:
+			cp[i] = maxRankScore
+		default:
+			cp[i] = -maxRankScore
+		}
+	}
+	if cp != nil {
+		return cp
+	}
+	return preds
+}
+
+func sanitizeFiniteLabels(labels []float64) []float64 {
+	var cp []float64
+	for i, v := range labels {
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			continue
+		}
+		if cp == nil {
+			cp = make([]float64, len(labels))
+			copy(cp, labels)
+		}
+		cp[i] = 0
+	}
+	if cp != nil {
+		return cp
+	}
+	return labels
+}
+
+func finalizeRankGradHess(grad, hess []float64) {
+	const minHess = 1e-16
+	for i := range grad {
+		if math.IsNaN(grad[i]) || math.IsInf(grad[i], 0) {
+			grad[i] = 0
+		}
+	}
+	for i := range hess {
+		if math.IsNaN(hess[i]) || math.IsInf(hess[i], 0) || hess[i] < minHess {
+			hess[i] = minHess
+		}
+	}
 }
 
 // computeLambdaRankFullClassic leaves 经典全配对（与 golden 对齐）。
@@ -120,6 +186,7 @@ func computeLambdaRankFullClassic(preds, labels, weights []float64, grad, hess [
 	ranks := currentRanks(preds)
 	ideal := idealDCG(labels, opts.NDCGK)
 	if opts.Scale == RankScaleNDCG && opts.Norm && ideal <= 0 {
+		clampMinHess(hess)
 		return
 	}
 
@@ -129,7 +196,7 @@ func computeLambdaRankFullClassic(preds, labels, weights []float64, grad, hess [
 			if labels[i] <= labels[j] {
 				continue
 			}
-			w := wi * weightAt(weights, j)
+			w := 0.5 * (wi + weightAt(weights, j))
 			rho := sigmoidRank(preds[i] - preds[j])
 			pairHess := rho * (1 - rho)
 
@@ -164,23 +231,26 @@ func computeLambdaRankXGB(preds, labels, weights []float64, grad, hess []float64
 	var sumLambda float64
 	forEachRankPair(preds, labels, opts.PairMethod, opts.NumPairPerSample, opts.PairSeed, groupIdx, opts.BoostRound,
 		func(rankHi, rankLo int) {
+			if rankHi < 0 || rankLo < 0 || rankHi >= len(rankIdx) || rankLo >= len(rankIdx) {
+				return
+			}
+			idxHi := rankIdx[rankHi]
+			idxLo := rankIdx[rankLo]
+			if labels[idxHi] < labels[idxLo] {
+				idxHi, idxLo = idxLo, idxHi
+				rankHi, rankLo = rankLo, rankHi
+			}
+			if labels[idxHi] <= labels[idxLo] {
+				return
+			}
 			scale := 1.0
 			if opts.Scale == RankScaleNDCG {
-				idxHi := rankIdx[rankHi]
-				idxLo := rankIdx[rankLo]
-				if labels[idxHi] < labels[idxLo] {
-					idxHi, idxLo = idxLo, idxHi
-					rankHi, rankLo = rankLo, rankHi
-				}
-				if labels[idxHi] <= labels[idxLo] {
-					return
-				}
 				scale = deltaNDCG(labels, ranks, idxHi, idxLo, ideal, opts.NDCGK, opts.MaxPosition)
 				if scale <= 0 {
 					return
 				}
 			}
-			w := weightAt(weights, rankIdx[rankHi]) * weightAt(weights, rankIdx[rankLo])
+			w := 0.5 * (weightAt(weights, idxHi) + weightAt(weights, idxLo))
 			lam := applyLambdaPair(preds, labels, rankIdx, rankHi, rankLo, scale*w, opts.ScoreNormalization, grad, hess)
 			sumLambda += lam
 		})
@@ -194,7 +264,7 @@ func computeLambdaRankXGB(preds, labels, weights []float64, grad, hess []float64
 func clampMinHess(hess []float64) {
 	const minHess = 1e-16
 	for i := range hess {
-		if hess[i] < minHess {
+		if math.IsNaN(hess[i]) || math.IsInf(hess[i], 0) || hess[i] < minHess {
 			hess[i] = minHess
 		}
 	}
@@ -211,10 +281,15 @@ func currentRanks(scores []float64) []int {
 		ps[i] = pair{s, i}
 	}
 	sort.Slice(ps, func(a, b int) bool {
-		if ps[a].score == ps[b].score {
+		sa, sb := ps[a].score, ps[b].score
+		na, nb := math.IsNaN(sa), math.IsNaN(sb)
+		if na != nb {
+			return !na
+		}
+		if sa == sb || (na && nb) {
 			return ps[a].idx < ps[b].idx
 		}
-		return ps[a].score > ps[b].score
+		return sa > sb
 	})
 	ranks := make([]int, n)
 	for pos, p := range ps {
@@ -224,8 +299,11 @@ func currentRanks(scores []float64) []int {
 }
 
 func gain(rel float64) float64 {
-	if rel <= 0 {
+	if rel <= 0 || math.IsNaN(rel) {
 		return 0
+	}
+	if rel >= 500 {
+		rel = 500
 	}
 	return math.Pow(2, rel) - 1
 }
@@ -272,24 +350,28 @@ func deltaNDCG(labels []float64, ranks []int, i, j int, ideal float64, k, maxPos
 		return 0
 	}
 	posI, posJ := ranks[i], ranks[j]
-	if maxPos > 0 {
-		if posI >= maxPos && posJ >= maxPos {
-			return 0
+	if maxPos > 0 && posI >= maxPos && posJ >= maxPos {
+		return 0
+	}
+	if k > 0 && posI >= k && posJ >= k {
+		return 0
+	}
+	di, dj := discountAt(posI), discountAt(posJ)
+	if k > 0 {
+		if posI >= k {
+			di = 0
+		}
+		if posJ >= k {
+			dj = 0
 		}
 	}
 	gi, gj := gain(labels[i]), gain(labels[j])
-	di, dj := discountAt(posI), discountAt(posJ)
 	delta := math.Abs(gi*(dj-di)+gj*(di-dj)) / ideal
 	return delta
 }
 
 func sigmoidRank(x float64) float64 {
-	if x >= 0 {
-		z := math.Exp(-x)
-		return 1 / (1 + z)
-	}
-	z := math.Exp(x)
-	return z / (1 + z)
+	return util.Sigmoid(x)
 }
 
 // PairwiseLambda 单对 RankNet λ 分量（rank:pairwise，|ΔZ|=1）。
@@ -315,8 +397,8 @@ func weightAt(weights []float64, i int) float64 {
 		return 1
 	}
 	w := weights[i]
-	if w <= 0 {
-		return 1
+	if w <= 0 || math.IsNaN(w) || math.IsInf(w, 0) {
+		return 0
 	}
 	return w
 }
@@ -331,11 +413,22 @@ func GradHessRanking(obj RankFunc, dm interface {
 		return fmt.Errorf("objective: ranking requires groups")
 	}
 	n := dm.NumRow()
-	if sumGroups(groups) != n {
-		return fmt.Errorf("objective: groups sum %d != rows %d", sumGroups(groups), n)
+	totalGroups, err := sumGroupsSafe(groups)
+	if err != nil {
+		return err
+	}
+	if totalGroups != n {
+		return fmt.Errorf("objective: groups sum %d != rows %d", totalGroups, n)
 	}
 	labels := dm.Labels()
 	weights := dm.Weights()
+	if len(preds) < n || len(labels) < n || len(grad) < n || len(hess) < n {
+		return fmt.Errorf("objective: slice length mismatch for n=%d (preds=%d labels=%d grad=%d hess=%d)",
+			n, len(preds), len(labels), len(grad), len(hess))
+	}
+	if weights != nil && len(weights) < n {
+		return fmt.Errorf("objective: weights length %d < rows %d", len(weights), n)
+	}
 	start := 0
 	bufG := make([]float64, 0, 64)
 	bufH := make([]float64, 0, 64)
@@ -363,12 +456,18 @@ func GradHessRanking(obj RankFunc, dm interface {
 	return nil
 }
 
-func sumGroups(g []int) int {
+func sumGroupsSafe(g []int) (int, error) {
 	s := 0
 	for _, v := range g {
+		if v <= 0 {
+			return 0, fmt.Errorf("objective: invalid group size %d", v)
+		}
+		if s > math.MaxInt-v {
+			return 0, fmt.Errorf("objective: groups sum overflow")
+		}
 		s += v
 	}
-	return s
+	return s, nil
 }
 
 func sliceOrNil(w []float64, start, end int) []float64 {
@@ -383,9 +482,17 @@ func gradHessGroupAt(obj RankFunc, groupIdx int, preds, labels, weights, grad, h
 	case RankPairwise:
 		o.Opts.GroupIdx = groupIdx
 		o.GradHessGroup(preds, labels, weights, grad, hess)
+	case *RankPairwise:
+		oCopy := *o
+		oCopy.Opts.GroupIdx = groupIdx
+		oCopy.GradHessGroup(preds, labels, weights, grad, hess)
 	case RankNDCG:
 		o.Opts.GroupIdx = groupIdx
 		o.GradHessGroup(preds, labels, weights, grad, hess)
+	case *RankNDCG:
+		oCopy := *o
+		oCopy.Opts.GroupIdx = groupIdx
+		oCopy.GradHessGroup(preds, labels, weights, grad, hess)
 	default:
 		obj.GradHessGroup(preds, labels, weights, grad, hess)
 	}
@@ -397,9 +504,17 @@ func SetRankBoostRound(obj Func, round int) Func {
 	case RankPairwise:
 		o.Opts.BoostRound = round
 		return o
+	case *RankPairwise:
+		oCopy := *o
+		oCopy.Opts.BoostRound = round
+		return &oCopy
 	case RankNDCG:
 		o.Opts.BoostRound = round
 		return o
+	case *RankNDCG:
+		oCopy := *o
+		oCopy.Opts.BoostRound = round
+		return &oCopy
 	default:
 		return obj
 	}

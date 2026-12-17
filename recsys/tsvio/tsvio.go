@@ -2,28 +2,25 @@ package tsvio
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
 
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 	"github.com/linkerlin/leaves/v2/recsys"
 )
 
 func writeLines(path string, lines []string) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	w := bufio.NewWriter(f)
+	var buf bytes.Buffer
 	for _, ln := range lines {
-		if _, err := w.WriteString(ln + "\n"); err != nil {
-			return err
-		}
+		buf.WriteString(ln)
+		buf.WriteByte('\n')
 	}
-	return w.Flush()
+	return fsatomic.WriteFileAtomic(path, buf.Bytes(), 0o644)
 }
 
 func readDataLines(path string) ([]string, error) {
@@ -34,9 +31,11 @@ func readDataLines(path string) ([]string, error) {
 	defer f.Close()
 	var lines []string
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := strings.TrimRight(sc.Text(), "\r\n")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 		lines = append(lines, line)
@@ -44,11 +43,22 @@ func readDataLines(path string) ([]string, error) {
 	return lines, sc.Err()
 }
 
+func parseFiniteTSVFloat(s string) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("non-finite float %q", s)
+	}
+	return v, nil
+}
+
 // WriteInteractions 写四元 samples TSV。
 func WriteInteractions(path string, rows []recsys.Interaction) error {
 	lines := []string{"User\tItem\tScore\tTag"}
 	for _, r := range rows {
-		lines = append(lines, fmt.Sprintf("%s\t%s\t%.6g\t%s", r.User, r.Item, r.Score, r.Tag))
+		lines = append(lines, fmt.Sprintf("%s\t%s\t%s\t%s", r.User, r.Item, strconv.FormatFloat(r.Score, 'g', -1, 64), r.Tag))
 	}
 	return writeLines(path, lines)
 }
@@ -68,7 +78,7 @@ func ReadInteractions(path string) ([]recsys.Interaction, error) {
 		if len(parts) < 4 {
 			return nil, fmt.Errorf("tsvio: bad interaction row %d", i+1)
 		}
-		score, err := strconv.ParseFloat(strings.TrimSpace(parts[2]), 64)
+		score, err := parseFiniteTSVFloat(parts[2])
 		if err != nil {
 			return nil, fmt.Errorf("tsvio: bad score row %d: %w", i+1, err)
 		}
@@ -124,7 +134,7 @@ func ReadCatalog(path string) (featNames []string, items []recsys.CatalogItem, e
 		}
 		feats := make([]float64, len(featNames))
 		for i := range feats {
-			feats[i], err = strconv.ParseFloat(parts[2+i], 64)
+			feats[i], err = parseFiniteTSVFloat(parts[2+i])
 			if err != nil {
 				return nil, nil, fmt.Errorf("tsvio: bad feat %s: %w", parts[0], err)
 			}
@@ -211,13 +221,13 @@ func ReadRecall(path string) (featNames []string, rows []recsys.RecallRow, err e
 		if len(parts) != len(header) {
 			return nil, nil, fmt.Errorf("tsvio: recall column mismatch")
 		}
-		rs, err := strconv.ParseFloat(parts[3], 64)
+		rs, err := parseFiniteTSVFloat(parts[3])
 		if err != nil {
 			return nil, nil, err
 		}
 		feats := make([]float64, len(featNames))
 		for i := range feats {
-			feats[i], err = strconv.ParseFloat(parts[4+i], 64)
+			feats[i], err = parseFiniteTSVFloat(parts[4+i])
 			if err != nil {
 				return nil, nil, err
 			}
@@ -230,21 +240,16 @@ func ReadRecall(path string) (featNames []string, rows []recsys.RecallRow, err e
 	return featNames, rows, nil
 }
 
-// WriteManifestJSONL 写 manifest。
+// WriteManifestJSONL 写 manifest（原子写）。
 func WriteManifestJSONL(path string, rows []recsys.ManifestRow) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	w := bufio.NewWriter(f)
-	enc := json.NewEncoder(w)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	for _, r := range rows {
 		if err := enc.Encode(r); err != nil {
 			return err
 		}
 	}
-	return w.Flush()
+	return fsatomic.WriteFileAtomic(path, buf.Bytes(), 0o644)
 }
 
 // ReadManifestJSONL 读 manifest。
@@ -270,7 +275,7 @@ func ReadManifestJSONL(path string) ([]recsys.ManifestRow, error) {
 func WriteDeal(path string, rows []recsys.DealRow) error {
 	lines := []string{"User\tItem\tTag\tScore\trank"}
 	for _, r := range rows {
-		lines = append(lines, fmt.Sprintf("%s\t%s\t%s\t%.6g\t%d", r.User, r.Item, r.Tag, r.Score, r.Rank))
+		lines = append(lines, fmt.Sprintf("%s\t%s\t%s\t%s\t%d", r.User, r.Item, r.Tag, strconv.FormatFloat(r.Score, 'g', -1, 64), r.Rank))
 	}
 	return writeLines(path, lines)
 }
@@ -290,7 +295,7 @@ func ReadDeal(path string) ([]recsys.DealRow, error) {
 		if len(parts) < 5 {
 			return nil, fmt.Errorf("tsvio: bad deal row %d", i+1)
 		}
-		score, err := strconv.ParseFloat(strings.TrimSpace(parts[3]), 64)
+		score, err := parseFiniteTSVFloat(parts[3])
 		if err != nil {
 			return nil, fmt.Errorf("tsvio: deal score row %d: %w", i+1, err)
 		}
@@ -305,11 +310,7 @@ func ReadDeal(path string) ([]recsys.DealRow, error) {
 	return out, nil
 }
 
-// WriteJSON 写 JSON 文件。
+// WriteJSON 写 JSON 文件（原子写）。
 func WriteJSON(path string, v any) error {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, append(b, '\n'), 0o644)
+	return fsatomic.WriteJSONAtomic(path, v, 0o644)
 }

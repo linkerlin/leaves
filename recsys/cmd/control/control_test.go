@@ -12,9 +12,11 @@ import (
 	"github.com/linkerlin/leaves/v2/recsys"
 	"github.com/linkerlin/leaves/v2/recsys/contract"
 	"github.com/linkerlin/leaves/v2/recsys/eval"
+	"github.com/linkerlin/leaves/v2/recsys/ledger"
 	"github.com/linkerlin/leaves/v2/recsys/monitor"
 	"github.com/linkerlin/leaves/v2/recsys/pipeline"
 	"github.com/linkerlin/leaves/v2/recsys/release"
+	"github.com/linkerlin/leaves/v2/recsys/replay"
 	"github.com/linkerlin/leaves/v2/recsys/synth"
 	"github.com/linkerlin/leaves/v2/recsys/tsvio"
 )
@@ -586,5 +588,258 @@ func TestAN8_PipelineFromCustomTSVAndPureJSONStdout(t *testing.T) {
 	}
 	if parsed["kind"] != "promote_request" || parsed["release_id"] != "rel-an8" {
 		t.Fatalf("unexpected promote_request JSON: %+v", parsed)
+	}
+}
+
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	orig := os.Stdout
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = wPipe
+	runErr := fn()
+	_ = wPipe.Close()
+	os.Stdout = orig
+	var buf [16384]byte
+	n, _ := rPipe.Read(buf[:])
+	_ = rPipe.Close()
+	return strings.TrimSpace(string(buf[:n])), runErr
+}
+
+func TestControlJSONOutputAcrossSubcommandsAndMonitorStatePersistence(t *testing.T) {
+	defer func() { controlJSONOutput = false }()
+
+	dir := t.TempDir()
+	ws := filepath.Join(dir, "ws")
+	w, err := recsys.NewWorkspace(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := recsys.DefaultSmokeConfig()
+	cfg.TrainUsers = 10
+	cfg.TestUsers = 4
+	cfg.RecallSize = 30
+	cfg.NumItems = 100
+	if _, err := pipeline.Run(w, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// snapshot --json
+	out, err := captureStdout(t, func() error {
+		return cmdSnapshot([]string{
+			"--json", "-workspace", ws, "-out", filepath.Join(dir, "snap.json"),
+			"-snapshot-id", "snap-j", "-purpose", "release",
+			"-time-start", "2026-08-01T00:00:00Z", "-time-end", "2026-08-20T00:00:00Z",
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil || parsed["kind"] != "snapshot" {
+		t.Fatalf("snapshot --json output invalid: err=%v out=%s", err, out)
+	}
+
+	// from-deal --json twice with different batch-id must not collide
+	ledgerPath := filepath.Join(dir, "ledger.jsonl")
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	for _, bid := range []string{"b1", "b2"} {
+		out, err = captureStdout(t, func() error {
+			return cmdFromDeal([]string{
+				"--json", "-workspace", ws, "-ledger", ledgerPath,
+				"-model-version", "m1", "-policy-version", "p1",
+				"-occurred-at", now.Format(time.RFC3339), "-batch-id", bid,
+			})
+		})
+		if err != nil {
+			t.Fatalf("from-deal %s: %v", bid, err)
+		}
+		if err := json.Unmarshal([]byte(out), &parsed); err != nil || parsed["kind"] != "from_deal" {
+			t.Fatalf("from-deal --json invalid: err=%v out=%s", err, out)
+		}
+	}
+
+	// monitor -state across two degraded windows with Consecutive=2
+	thPath := filepath.Join(dir, "mon_th.json")
+	writeJSON(t, thPath, []monitor.Threshold{
+		{Layer: "deal", Name: "deck_fill_rate", Min: ptr(1.1), Level: contract.StatusBlock},
+	})
+	trPath := filepath.Join(dir, "mon_tr.json")
+	writeJSON(t, trPath, []monitor.Trigger{
+		{Name: "fill-2", Metric: "deck_fill_rate", Level: contract.StatusBlock, Consecutive: 2, Action: monitor.ActionRollback},
+	})
+	trigState := filepath.Join(dir, "trigger_state.json")
+	firedPath := filepath.Join(dir, "fired.jsonl")
+
+	// Window 1: streak becomes 1 -> no fire
+	out, err = captureStdout(t, func() error {
+		return cmdMonitor([]string{
+			"--json", "-ledger", ledgerPath, "-workspace", ws,
+			"-window-start", now.Format(time.RFC3339), "-window-end", now.Add(time.Hour).Format(time.RFC3339),
+			"-thresholds", thPath, "-triggers", trPath, "-state", trigState,
+			"-out", filepath.Join(dir, "m1.json"), "-fired", firedPath,
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil || parsed["kind"] != "monitor_report" {
+		t.Fatalf("monitor --json invalid: err=%v out=%s", err, out)
+	}
+	f1, _ := contract.ReadJSONL[monitor.Fired](firedPath)
+	if len(f1) != 0 {
+		t.Fatalf("window 1 should not fire with consecutive=2: %+v", f1)
+	}
+
+	// Window 2: new process / invocation loads persisted streak=1 -> hits 2 and fires!
+	_, err = captureStdout(t, func() error {
+		return cmdMonitor([]string{
+			"--json", "-ledger", ledgerPath, "-workspace", ws,
+			"-window-start", now.Add(time.Hour).Format(time.RFC3339), "-window-end", now.Add(2 * time.Hour).Format(time.RFC3339),
+			"-thresholds", thPath, "-triggers", trPath, "-state", trigState,
+			"-out", filepath.Join(dir, "m2.json"), "-fired", firedPath,
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := contract.ReadJSONL[monitor.Fired](firedPath)
+	if err != nil || len(f2) != 1 || f2[0].Streak != 2 {
+		t.Fatalf("window 2 must fire persisted streak=2: err=%v fired=%+v", err, f2)
+	}
+}
+
+func TestControlReleasePersistBeforePrintOnWriteFailure(t *testing.T) {
+	defer func() { controlJSONOutput = false }()
+
+	dir := t.TempDir()
+	lockedDir := filepath.Join(dir, "ro")
+	if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	model := filepath.Join(dir, "m.leaves.json")
+	if err := os.WriteFile(model, []byte(`{"m":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	evalPath := filepath.Join(dir, "eval.json")
+	writeJSON(t, evalPath, evalReportFile{
+		Metrics: map[string]float64{"ndcg_at_k": 0.5},
+		Gates: []contract.GateResult{
+			{Layer: eval.LayerData, Name: "d", Status: contract.StatusOK},
+			{Layer: eval.LayerCandidateRank, Name: "r", Status: contract.StatusOK},
+			{Layer: eval.LayerDeal, Name: "l", Status: contract.StatusOK},
+		},
+	})
+	statePath := filepath.Join(lockedDir, "release_state.json")
+	if err := cmdRelease([]string{
+		"-state", statePath, "-action", "candidate",
+		"-release-id", "rel-p", "-run-id", "run-1", "-snapshot-id", "snap-1",
+		"-policy-version", "p1", "-evaluation", evalPath, "-model", model,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdRelease([]string{"-state", statePath, "-action", "approve", "-approver", "alice"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Lock statePath open (blocks Windows atomic rename) and chmod dir (blocks POSIX temp file creation).
+	hold, err := os.Open(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Close()
+	_ = os.Chmod(lockedDir, 0o555)
+	defer func() { _ = os.Chmod(lockedDir, 0o755) }()
+
+	out, runErr := captureStdout(t, func() error {
+		return cmdRelease([]string{"--json", "-state", statePath, "-action", "confirm-promote", "-model-version", "v1"})
+	})
+	if runErr == nil {
+		t.Skip("filesystem allowed write despite open handle & 0o555 dir (e.g. root on POSIX)")
+	}
+	if strings.Contains(out, "promote_request") {
+		t.Fatalf("promote_request must NOT be printed when state persistence fails; stdout=%s", out)
+	}
+}
+
+func TestControlHardeningPositionalArgsZeroThresholdAndExpectedHash(t *testing.T) {
+	dir := t.TempDir()
+	// 1. Extra positional arg rejected as errUsage (exitCode 1)
+	err := cmdSplit([]string{"-events", "e.jsonl", "-train-end", "2026-08-20T00:00:00Z", "-val-start", "2026-08-21T00:00:00Z", "-test-start", "2026-08-22T00:00:00Z", "-out-dir", dir, "stray-arg"})
+	if err == nil || exitCode(err) != 1 {
+		t.Fatalf("expected usage exit 1 for stray positional arg, got err=%v code=%d", err, exitCode(err))
+	}
+	// Missing file -> os.ErrNotExist -> exitCode 1
+	errMiss := cmdEval([]string{"-workspace", filepath.Join(dir, "missing_ws"), "-out", filepath.Join(dir, "eval.json")})
+	if errMiss == nil || exitCode(errMiss) != 1 {
+		t.Fatalf("expected IO exit 1 on missing file, got err=%v code=%d", errMiss, exitCode(errMiss))
+	}
+
+	// Explicit -positive-threshold=0 marks zero-value feedback as positive (not skipped via != 0 check)
+	ledgerPath := filepath.Join(dir, "replay_zero.jsonl")
+	lg, err := ledger.Open(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 8, 20, 10, 0, 0, 0, time.UTC)
+	if err := lg.AppendDecision(contract.DecisionEvent{
+		DecisionID: "d1", RequestID: "r1", SubjectID: "u1", OccurredAt: at,
+		ModelVersion: "m1", FeatureSchemaHash: strings.Repeat("a", 64),
+		CandidateSetID: "cs1", PolicyVersion: "p1",
+		Items: []contract.DecisionItem{{ItemID: "i1", Rank: 1, Reason: contract.ReasonOK}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lg.AppendExposure(contract.ExposureEvent{
+		ExposureID: "x1", DecisionID: "d1", ItemID: "i1", Position: 1,
+		OccurredAt: at.Add(time.Second), Status: contract.ExposureShown,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lg.AppendFeedback(contract.FeedbackEvent{
+		EventID: "f1", ExposureID: "x1", OccurredAt: at.Add(time.Minute),
+		EventType: contract.EventRating, Value: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repPath := filepath.Join(dir, "replay_report.json")
+	if err := cmdReplay([]string{
+		"-ledger", ledgerPath,
+		"-out", filepath.Join(dir, "samples.jsonl"),
+		"-report", repPath,
+		"-positive-threshold=0",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var rr replay.Report
+	readJSONFile(t, repPath, &rr)
+	if rr.Positives != 1 {
+		t.Fatalf("expected -positive-threshold=0 to mark Value=0 feedback positive, got %+v", rr)
+	}
+
+	// 2. -expected-model-sha256 rejects hash mismatch
+	model := filepath.Join(dir, "m.leaves.json")
+	if err := os.WriteFile(model, []byte(`{"m":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	evalPath := filepath.Join(dir, "eval.json")
+	writeJSON(t, evalPath, evalReportFile{
+		Metrics: map[string]float64{"ndcg_at_k": 0.5},
+		Gates: []contract.GateResult{
+			{Layer: eval.LayerData, Name: "d", Status: contract.StatusOK},
+			{Layer: eval.LayerCandidateRank, Name: "r", Status: contract.StatusOK},
+			{Layer: eval.LayerDeal, Name: "l", Status: contract.StatusOK},
+		},
+	})
+	errHash := cmdRelease([]string{
+		"-state", filepath.Join(dir, "rel.json"), "-action", "candidate",
+		"-release-id", "rel-1", "-run-id", "run-1", "-snapshot-id", "snap-1",
+		"-policy-version", "p1", "-evaluation", evalPath, "-model", model,
+		"-expected-model-sha256", strings.Repeat("0", 64),
+	})
+	if errHash == nil || !strings.Contains(errHash.Error(), "sha256 mismatch") {
+		t.Fatalf("expected sha256 mismatch error, got %v", errHash)
 	}
 }

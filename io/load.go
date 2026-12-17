@@ -8,11 +8,19 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/linkerlin/leaves/v2/internal/xgbin"
 	"github.com/linkerlin/leaves/v2/model"
 	"github.com/linkerlin/leaves/v2/tree"
 )
+
+func init() {
+	model.RegisterReloadLoader(func(path string, opts any) (*model.Ensemble, error) {
+		lo, _ := opts.(*LoadOptions)
+		return LoadFromFile(path, lo)
+	})
+}
 
 // LoaderFunc 由根包注册的遗留模型加载函数。
 // 返回 *leaves.Ensemble，以 interface{} 避免 io→leaves 循环依赖。
@@ -22,14 +30,17 @@ type LoaderFunc func(filename string, opts *LoadOptions) (interface{}, error)
 type EngineBuilder func(legacy interface{}, opts *LoadOptions) (*model.Ensemble, error)
 
 var (
+	legacyLoaderMu    sync.RWMutex
 	registeredLoader  LoaderFunc
 	registeredBuilder EngineBuilder
 )
 
 // RegisterLegacyLoader 注册根包加载器（在 leaves.init 中调用）。
 func RegisterLegacyLoader(loader LoaderFunc, builder EngineBuilder) {
+	legacyLoaderMu.Lock()
 	registeredLoader = loader
 	registeredBuilder = builder
+	legacyLoaderMu.Unlock()
 }
 
 // DetectFormat 根据文件内容/扩展名检测模型格式。
@@ -134,7 +145,15 @@ func detectJSONFormat(filename string) (Format, error) {
 	if probe.TreeInfo != nil {
 		return FormatLightGBMJSON, nil
 	}
-	return FormatLightGBMJSON, nil
+	sup := SupportOf(FormatUnknown)
+	return FormatUnknown, &LoadError{
+		Path:   filename,
+		Format: FormatUnknown,
+		Level:  SupportUnsupported,
+		Op:     "detect",
+		Msg:    "unrecognized JSON model format (missing leaves_version, learner, or tree_info)",
+		Hint:   sup.Hint,
+	}
 }
 
 func detectBinaryFormat(filename string) (Format, error) {
@@ -195,6 +214,10 @@ func probeXGBBinaryHeader(f *os.File) bool {
 	if _, err := f.Seek(0, 0); err != nil {
 		return false
 	}
+	r := bufio.NewReader(f)
+	if peek, err := r.Peek(4); err == nil && string(peek) == "binf" {
+		_, _ = r.Discard(4)
+	}
 	ok := false
 	func() {
 		defer func() {
@@ -202,8 +225,11 @@ func probeXGBBinaryHeader(f *os.File) bool {
 				ok = false
 			}
 		}()
-		if _, err := xgbin.ReadModelHeader(bufio.NewReader(f)); err == nil {
-			ok = true
+		if hdr, err := xgbin.ReadModelHeader(r); err == nil {
+			switch hdr.NameGbm {
+			case "gbtree", "dart", "gblinear":
+				ok = hdr.Param.NumFeatures > 0
+			}
 		}
 	}()
 	return ok
@@ -235,10 +261,13 @@ func LoadFromFile(filename string, opts *LoadOptions) (*model.Ensemble, error) {
 		return nil, wrapLoadError(filename, format, err)
 	}
 
-	if registeredLoader == nil || registeredBuilder == nil {
+	legacyLoaderMu.RLock()
+	loader, builder := registeredLoader, registeredBuilder
+	legacyLoaderMu.RUnlock()
+	if loader == nil || builder == nil {
 		return nil, wrapLoadError(filename, format, fmt.Errorf("io loader not registered: import github.com/linkerlin/leaves/v2 to enable"))
 	}
-	legacy, err := registeredLoader(filename, opts)
+	legacy, err := loader(filename, opts)
 	if err != nil {
 		if format == FormatUnknown {
 			if f2, e2 := DetectFormat(filename); e2 == nil {
@@ -250,7 +279,7 @@ func LoadFromFile(filename string, opts *LoadOptions) (*model.Ensemble, error) {
 	if legacy == nil {
 		return nil, wrapLoadError(filename, format, fmt.Errorf("loader returned nil model"))
 	}
-	ens, err = registeredBuilder(legacy, opts)
+	ens, err = builder(legacy, opts)
 	if err != nil {
 		return nil, wrapLoadError(filename, format, err)
 	}

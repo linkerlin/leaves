@@ -18,12 +18,16 @@ func effectiveThreads(n int) int {
 }
 
 type histSplitPick struct {
-	feat  int
-	thr   float64
-	gain  float64
-	left  []int
-	right []int
-	ok    bool
+	feat        int
+	thr         float64
+	gain        float64
+	defaultLeft bool
+	catSmall    bool
+	left        []int
+	right       []int
+	leftBounds  monoInterval
+	rightBounds monoInterval
+	ok          bool
 }
 
 func betterHistPick(a, b histSplitPick) histSplitPick {
@@ -56,18 +60,19 @@ func findBestHistSplit(
 	sumG, sumH []float64,
 	row []float64,
 	depth int,
+	bounds monoInterval,
 	cfg Config,
 ) histSplitPick {
-	best := histSplitPick{gain: cfg.Gamma}
+	best := histSplitPick{gain: cfg.Gamma, defaultLeft: true}
 	if len(feats) == 0 {
 		return best
 	}
 
 	if !gpuHistBatchEnabled(cfg) {
-		return parallelEvalHistFeats(dm, idx, feats, grad, hess, sumG, sumH, row, cfg, nil)
+		return parallelEvalHistFeats(dm, idx, feats, grad, hess, sumG, sumH, row, bounds, cfg, nil)
 	}
 
-	gpuFeats := filterGPUHistFeats(feats, idx, depth, cfg)
+	gpuFeats := filterGPUHistFeats(dm, feats, idx, depth, cfg)
 	gpuSet := make(map[int]struct{}, len(gpuFeats))
 	for _, f := range gpuFeats {
 		gpuSet[f] = struct{}{}
@@ -84,18 +89,16 @@ func findBestHistSplit(
 		gpuDone = enqueueGPUHistBatch(gpuFeats, idx, grad, hess, sumG[0], sumH[0], cfg.Lambda, cfg)
 	}
 
-	// 阶段 1：GPU worker 排队时，CPU 并行评估非 GPU 特征
 	if len(cpuOnly) > 0 {
-		best = betterHistPick(best, parallelEvalHistFeats(dm, idx, cpuOnly, grad, hess, sumG, sumH, row, cfg, nil))
+		best = betterHistPick(best, parallelEvalHistFeats(dm, idx, cpuOnly, grad, hess, sumG, sumH, row, bounds, cfg, nil))
 	}
 
-	// 阶段 2：取回 GPU 直方图，评估 GPU 特征
 	if gpuDone != nil {
 		prebuilt := <-gpuDone
 		if len(prebuilt) > 0 {
-			best = betterHistPick(best, parallelEvalHistFeats(dm, idx, gpuFeats, grad, hess, sumG, sumH, row, cfg, prebuilt))
+			best = betterHistPick(best, parallelEvalHistFeats(dm, idx, gpuFeats, grad, hess, sumG, sumH, row, bounds, cfg, prebuilt))
 		} else {
-			best = betterHistPick(best, parallelEvalHistFeats(dm, idx, gpuFeats, grad, hess, sumG, sumH, row, cfg, nil))
+			best = betterHistPick(best, parallelEvalHistFeats(dm, idx, gpuFeats, grad, hess, sumG, sumH, row, bounds, cfg, nil))
 		}
 	}
 
@@ -109,10 +112,11 @@ func parallelEvalHistFeats(
 	grad, hess []float64,
 	sumG, sumH []float64,
 	row []float64,
+	bounds monoInterval,
 	cfg Config,
 	prebuilt map[int]gpuHistResult,
 ) histSplitPick {
-	best := histSplitPick{gain: cfg.Gamma}
+	best := histSplitPick{gain: cfg.Gamma, defaultLeft: true}
 	if len(feats) == 0 {
 		return best
 	}
@@ -125,7 +129,7 @@ func parallelEvalHistFeats(
 				gh = &rr
 			}
 		}
-		return histSplitFromFeat(dm, idx, f, grad, hess, sumG, sumH, rowBuf, cfg, gh)
+		return histSplitFromFeat(dm, idx, f, grad, hess, sumG, sumH, rowBuf, bounds, cfg, gh)
 	}
 
 	nThreads := effectiveThreads(cfg.NumThreads)
@@ -138,6 +142,7 @@ func parallelEvalHistFeats(
 		return best
 	}
 
+	rowLen := dm.NumCol()
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	chunk := (len(feats) + nThreads - 1) / nThreads
@@ -153,8 +158,8 @@ func parallelEvalHistFeats(
 		wg.Add(1)
 		go func(featBlock []int) {
 			defer wg.Done()
-			localRow := make([]float64, cap(row))
-			local := histSplitPick{gain: cfg.Gamma}
+			localRow := make([]float64, rowLen)
+			local := histSplitPick{gain: cfg.Gamma, defaultLeft: true}
 			for _, f := range featBlock {
 				if pick := evalFeat(f, localRow); pick.ok {
 					local = betterHistPick(local, pick)

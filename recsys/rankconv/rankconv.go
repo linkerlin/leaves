@@ -1,13 +1,14 @@
 package rankconv
 
 import (
-	"bufio"
+	"bytes"
+	"encoding/json"
 	"fmt"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 	"github.com/linkerlin/leaves/v2/recsys"
 )
 
@@ -42,18 +43,15 @@ func Run(
 		users = append(users, u)
 	}
 	sort.Slice(users, func(i, j int) bool {
-		return qidByUser[users[i]] < qidByUser[users[j]]
+		qi, qj := qidByUser[users[i]], qidByUser[users[j]]
+		if qi == qj {
+			return users[i] < users[j]
+		}
+		return qi < qj
 	})
 
-	rf, err := os.Create(rankPath)
-	if err != nil {
-		return Result{}, err
-	}
-	defer rf.Close()
-	w := bufio.NewWriter(rf)
-	if _, err := w.WriteString("# qid label feat1 feat2 ...\n"); err != nil {
-		return Result{}, err
-	}
+	var rankBuf bytes.Buffer
+	rankBuf.WriteString("# qid label feat1 feat2 ...\n")
 
 	var manifest []recsys.ManifestRow
 	for _, user := range users {
@@ -63,6 +61,9 @@ func Run(
 		}
 		rows := byUser[user]
 		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].RecallScore == rows[j].RecallScore {
+				return rows[i].Item < rows[j].Item
+			}
 			return rows[i].RecallScore > rows[j].RecallScore
 		})
 		for _, r := range rows {
@@ -71,15 +72,14 @@ func Run(
 			if err != nil {
 				return Result{}, err
 			}
-			if _, err := w.WriteString(line + "\n"); err != nil {
-				return Result{}, err
-			}
+			rankBuf.WriteString(line)
+			rankBuf.WriteByte('\n')
 			manifest = append(manifest, recsys.ManifestRow{
 				User: user, Item: r.Item, Tag: r.Tag, RecallScore: r.RecallScore,
 			})
 		}
 	}
-	if err := w.Flush(); err != nil {
+	if err := fsatomic.WriteFileAtomic(rankPath, rankBuf.Bytes(), 0o644); err != nil {
 		return Result{}, err
 	}
 	if err := writeManifest(manifestPath, manifest); err != nil {
@@ -112,18 +112,12 @@ func formatRankLine(qid int, label float64, feats []float64) (string, error) {
 }
 
 func writeManifest(path string, rows []recsys.ManifestRow) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	w := bufio.NewWriter(f)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	for _, r := range rows {
-		line := fmt.Sprintf("{\"User\":%q,\"Item\":%q,\"Tag\":%q,\"recall_score\":%.6g}\n",
-			r.User, r.Item, r.Tag, r.RecallScore)
-		if _, err := w.WriteString(line); err != nil {
+		if err := enc.Encode(r); err != nil {
 			return err
 		}
 	}
-	return w.Flush()
+	return fsatomic.WriteFileAtomic(path, buf.Bytes(), 0o644)
 }

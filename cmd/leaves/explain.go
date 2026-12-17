@@ -5,58 +5,83 @@ import (
 	"flag"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/linkerlin/leaves/v2/explain"
-	leavesio "github.com/linkerlin/leaves/v2/io"
+	"github.com/linkerlin/leaves/v2/internal/artifact"
 	"github.com/linkerlin/leaves/v2/model"
 )
 
-func cmdExplain(args []string) error {
+type explainFlags struct {
+	modelPath  *string
+	kind       *string
+	impType    *string
+	summary    *bool
+	dumpFormat *string
+	dataPath   *string
+	maxRows    *int
+	metrics    *string
+	labelCol   *string
+	dropCols   *string
+	naPolicy   *string
+	autoEncode *bool
+}
+
+func newExplainFlags() (*flag.FlagSet, *explainFlags) {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "用法: leaves explain --model PATH [--type importance|shap|shap-summary|interaction|dump] [--data PATH] [--max-rows N] [--metrics PATH]")
 	}
-	modelPath := fs.String("model", "", "模型路径（支持 leaves.json/XGB/LGB/sklearn/ONNX，必需）")
-	kind := fs.String("type", "importance", "importance（无需数据）| shap | shap-summary | interaction | dump")
-	impType := fs.String("importance-type", "gain", "importance 子类型：gain（默认）| weight | cover | total_gain | total_cover（WP-37）")
-	summary := fs.Bool("summary", false, "--type shap 时输出全局 mean_abs_shap 排序汇总而非逐行数组（WP-37）")
-	dumpFormat := fs.String("dump-format", "json", "--type dump 时的格式：json（默认）| text | dot（WP-37）")
-	dataPath := fs.String("data", "", "数据路径（--type shap/interaction 必需）")
-	maxRows := fs.Int("max-rows", 100, "SHAP/interaction 最多样本数（默认 100，上限 500）")
-	metricsPath := fs.String("metrics", "", "输出路径（空=stdout）")
-	labelCol := fs.String("label-col", "", "显式指定标签列名或 0-based 索引（WP-22）")
-	dropCols := fs.String("drop-cols", "", "逗号分隔需丢弃的列名或索引")
-	naPolicy := fs.String("na-policy", "error", "缺失值策略：error|skip-row|nan")
-	autoEncode := fs.Bool("auto-encode", false, "将非数值字符串特征列自动按字典序编码（默认优先复用模型内 category_maps）")
-	if err := fs.Parse(args); err != nil {
+	f := &explainFlags{
+		modelPath:  fs.String("model", "", "模型路径（支持 leaves.json/XGB/LGB/sklearn/ONNX，必需）"),
+		kind:       fs.String("type", "importance", "importance（无需数据）| shap | shap-summary | interaction | dump"),
+		impType:    fs.String("importance-type", "gain", "importance 子类型：gain（默认）| weight | cover | total_gain | total_cover（WP-37）"),
+		summary:    fs.Bool("summary", false, "--type shap 时输出全局 mean_abs_shap 排序汇总而非逐行数组（WP-37）"),
+		dumpFormat: fs.String("dump-format", "json", "--type dump 时的格式：json（默认）| text | dot（WP-37）"),
+		dataPath:   fs.String("data", "", "数据路径（--type shap/interaction 必需）"),
+		maxRows:    fs.Int("max-rows", 100, "SHAP/interaction 最多样本数（默认 100，上限 500）"),
+		metrics:    fs.String("metrics", "", "输出路径（空=stdout）"),
+		labelCol:   fs.String("label-col", "", "显式指定标签列名或 0-based 索引（WP-22）"),
+		dropCols:   fs.String("drop-cols", "", "逗号分隔需丢弃的列名或索引"),
+		naPolicy:   fs.String("na-policy", "error", "缺失值策略：error|skip-row|nan"),
+		autoEncode: fs.Bool("auto-encode", false, "将非数值字符串特征列自动按字典序编码（默认优先复用模型内 category_maps）"),
+	}
+	return fs, f
+}
+
+func cmdExplain(args []string) error {
+	fs, f := newExplainFlags()
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if *modelPath == "" {
+	if *f.modelPath == "" {
 		return errUsage("--model 必需")
 	}
-	ir, _, _, err := leavesio.LoadModelIR(*modelPath)
+	if *f.maxRows <= 0 {
+		return errUsage("--max-rows 须大于 0")
+	}
+	loaded, err := artifact.LoadModel(*f.modelPath, false)
 	if err != nil {
 		return fmt.Errorf("parse model: %w", err)
 	}
-	if ir.Forest == nil {
+	defer func() { _ = loaded.Close() }()
+	ir := loaded.IR
+	if ir == nil || ir.Forest == nil {
 		return fmt.Errorf("model has no forest（仅树模型支持 explain）")
 	}
 
-	switch strings.ToLower(strings.TrimSpace(*kind)) {
+	switch strings.ToLower(strings.TrimSpace(*f.kind)) {
 	case "importance":
-		return explainImportance(ir, *impType, *dataPath, *naPolicy, *labelCol, *dropCols, *autoEncode, *metricsPath)
+		return explainImportance(ir, *f.impType, *f.dataPath, *f.naPolicy, *f.labelCol, *f.dropCols, *f.autoEncode, *f.metrics)
 	case "shap":
-		return explainSHAP(ir, *dataPath, *naPolicy, *labelCol, *dropCols, *autoEncode, *maxRows, *summary, *metricsPath)
+		return explainSHAP(ir, *f.dataPath, *f.naPolicy, *f.labelCol, *f.dropCols, *f.autoEncode, *f.maxRows, *f.summary, *f.metrics)
 	case "shap-summary", "shap_summary":
-		return explainSHAP(ir, *dataPath, *naPolicy, *labelCol, *dropCols, *autoEncode, *maxRows, true, *metricsPath)
+		return explainSHAP(ir, *f.dataPath, *f.naPolicy, *f.labelCol, *f.dropCols, *f.autoEncode, *f.maxRows, true, *f.metrics)
 	case "interaction", "interactions":
-		return explainInteraction(ir, *dataPath, *naPolicy, *labelCol, *dropCols, *autoEncode, *maxRows, *metricsPath)
+		return explainInteraction(ir, *f.dataPath, *f.naPolicy, *f.labelCol, *f.dropCols, *f.autoEncode, *f.maxRows, *f.metrics)
 	case "dump":
-		return explainDump(ir, *dumpFormat, *dataPath, *naPolicy, *labelCol, *dropCols, *autoEncode, *metricsPath)
+		return explainDump(ir, *f.dumpFormat, *f.dataPath, *f.naPolicy, *f.labelCol, *f.dropCols, *f.autoEncode, *f.metrics)
 	default:
 		return errUsage("--type 仅支持 importance|shap|shap-summary|interaction|dump")
 	}
@@ -65,11 +90,45 @@ func cmdExplain(args []string) error {
 func resolveExplainFeatureNames(ir *model.ModelIR, dataPath, naPolicy, labelCol, dropCols string, autoEncode bool) []string {
 	names := ir.FeatureNames
 	if len(names) == 0 && dataPath != "" {
-		if dm, err := loadMatrixWithColsAndCats(dataPath, naPolicy, 0, labelCol, dropCols, "", autoEncode, ir.CategoryMaps); err == nil {
+		if dm, err := loadMatrixFull(dataPath, naPolicy, 0, labelCol, dropCols, "", "", autoEncode, ir.CategoryMaps, nil); err == nil {
 			names = featureNamesOf(dm)
 		}
 	}
 	return names
+}
+
+func loadExplainRows(ir *model.ModelIR, dataPath, naPolicy, labelCol, dropCols string, autoEncode bool, maxCap, maxRows int) ([][]float64, int, []string, error) {
+	dm, err := loadMatrixFull(dataPath, naPolicy, 0, labelCol, dropCols, "", "", autoEncode, ir.CategoryMaps, ir.FeatureNames)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	vals, err := denseVals(dm)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	cols := dm.NumCol()
+	if cols <= 0 {
+		return nil, 0, nil, errAgent("feature_mismatch", "explain: 数据集特征列数为 0", "检查 --drop-cols 与 --label-col 是否误删了全部特征", false)
+	}
+	n := len(vals) / cols
+	if n <= 0 {
+		return nil, 0, nil, errAgent("data_load", "explain: 数据集有效样本数为 0", "检查 --data 文件或调整 --na-policy", false)
+	}
+	if maxCap > 0 && n > maxCap {
+		n = maxCap
+	}
+	if maxRows > 0 && maxRows < n {
+		n = maxRows
+	}
+	rows := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		rows[i] = vals[i*cols : (i+1)*cols]
+	}
+	names := ir.FeatureNames
+	if len(names) == 0 {
+		names = featureNamesOf(dm)
+	}
+	return rows, cols, names, nil
 }
 
 func explainImportance(ir *model.ModelIR, impTypeStr, dataPath, naPolicy, labelCol, dropCols string, autoEncode bool, metricsPath string) error {
@@ -100,59 +159,33 @@ func explainImportance(ir *model.ModelIR, impTypeStr, dataPath, naPolicy, labelC
 	fiGain := explain.ComputeImportance(ir.Forest, explain.ImportanceGain, names)
 	fiWeight := explain.ComputeImportance(ir.Forest, explain.ImportanceWeight, names)
 	fiCover := explain.ComputeImportance(ir.Forest, explain.ImportanceCover, names)
-	fiGainPct := explain.ComputeImportance(ir.Forest, explain.ImportanceTotalGain, names)
-	fiCoverPct := explain.ComputeImportance(ir.Forest, explain.ImportanceTotalCover, names)
+	fiTotalGain := explain.ComputeImportance(ir.Forest, explain.ImportanceTotalGain, names)
+	fiTotalCover := explain.ComputeImportance(ir.Forest, explain.ImportanceTotalCover, names)
 
-	feats := []map[string]any{}
-	ranked := []map[string]any{}
+	nFeat := len(fiPrimary.Scores)
+	feats := make([]map[string]any, nFeat)
+	ranked := make([]map[string]any, nFeat)
 	var zeroGain []string
-	nFeat := 0
-	if fiPrimary != nil {
-		nFeat = len(fiPrimary.Scores)
-		for i := 0; i < nFeat; i++ {
-			nm := fiPrimary.Names[i]
-			score := fiPrimary.Scores[i]
-			gain := 0.0
-			if fiGain != nil && i < len(fiGain.Scores) {
-				gain = fiGain.Scores[i]
-			}
-			weight := 0.0
-			if fiWeight != nil && i < len(fiWeight.Scores) {
-				weight = fiWeight.Scores[i]
-			}
-			cover := 0.0
-			if fiCover != nil && i < len(fiCover.Scores) {
-				cover = fiCover.Scores[i]
-			}
-			gainPct := 0.0
-			if fiGainPct != nil && i < len(fiGainPct.Scores) {
-				gainPct = fiGainPct.Scores[i]
-			}
-			coverPct := 0.0
-			if fiCoverPct != nil && i < len(fiCoverPct.Scores) {
-				coverPct = fiCoverPct.Scores[i]
-			}
-			if gain <= 0 {
-				zeroGain = append(zeroGain, nm)
-			}
-			entry := map[string]any{
-				"name":        nm,
-				"score":       score,
-				"gain":        gain,
-				"split_count": int(math.Round(weight)),
-				"cover":       cover,
-				"gain_pct":    gainPct,
-				"cover_pct":   coverPct,
-			}
-			feats = append(feats, entry)
-			ranked = append(ranked, entry)
+	for j := 0; j < nFeat; j++ {
+		nm := fiPrimary.Names[j]
+		if fiGain.Scores[j] == 0 {
+			zeroGain = append(zeroGain, nm)
 		}
-		sort.SliceStable(ranked, func(i, j int) bool {
-			si, _ := ranked[i]["score"].(float64)
-			sj, _ := ranked[j]["score"].(float64)
-			return si > sj
-		})
+		entry := map[string]any{
+			"name":        nm,
+			"gain":        fiGain.Scores[j],
+			"weight":      fiWeight.Scores[j],
+			"cover":       fiCover.Scores[j],
+			"total_gain":  fiTotalGain.Scores[j],
+			"total_cover": fiTotalCover.Scores[j],
+			"score":       fiPrimary.Scores[j],
+		}
+		feats[j] = entry
+		ranked[j] = entry
 	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		return ranked[i]["score"].(float64) > ranked[j]["score"].(float64)
+	})
 	return writeJSON(metricsPath, map[string]any{
 		"schema_version":     metricsSchemaVersion,
 		"type":               normType,
@@ -167,32 +200,13 @@ func explainSHAP(ir *model.ModelIR, dataPath, naPolicy, labelCol, dropCols strin
 	if dataPath == "" {
 		return errUsage("--type shap 需要 --data")
 	}
-	dm, err := loadMatrixFull(dataPath, naPolicy, 0, labelCol, dropCols, "", "", autoEncode, ir.CategoryMaps, ir.FeatureNames)
+	rows, cols, names, err := loadExplainRows(ir, dataPath, naPolicy, labelCol, dropCols, autoEncode, 500, maxRows)
 	if err != nil {
-		return err
+		return wrapLoadError(err)
 	}
-	vals, err := denseVals(dm)
-	if err != nil {
-		return err
-	}
-	cols := dm.NumCol()
-	n := len(vals) / cols
-	if n > 500 {
-		n = 500 // ponytail: SHAP 成本高，硬上限。
-	}
-	if maxRows > 0 && maxRows < n {
-		n = maxRows
-	}
-	rows := make([][]float64, n)
-	for i := 0; i < n; i++ {
-		rows[i] = vals[i*cols : (i+1)*cols]
-	}
+	n := len(rows)
 
 	exp := explain.NewTreeExplainer(ir.Forest)
-	names := ir.FeatureNames
-	if len(names) == 0 {
-		names = featureNamesOf(dm)
-	}
 	featureNameAt := func(j int) string {
 		if j < len(names) && names[j] != "" {
 			return names[j]
@@ -357,32 +371,13 @@ func explainInteraction(ir *model.ModelIR, dataPath, naPolicy, labelCol, dropCol
 	if dataPath == "" {
 		return errUsage("--type interaction 需要 --data")
 	}
-	dm, err := loadMatrixFull(dataPath, naPolicy, 0, labelCol, dropCols, "", "", autoEncode, ir.CategoryMaps, ir.FeatureNames)
+	rows, cols, names, err := loadExplainRows(ir, dataPath, naPolicy, labelCol, dropCols, autoEncode, 200, maxRows)
 	if err != nil {
 		return err
 	}
-	vals, err := denseVals(dm)
-	if err != nil {
-		return err
-	}
-	cols := dm.NumCol()
-	n := len(vals) / cols
-	if n > 200 {
-		n = 200
-	}
-	if maxRows > 0 && maxRows < n {
-		n = maxRows
-	}
-	rows := make([][]float64, n)
-	for i := 0; i < n; i++ {
-		rows[i] = vals[i*cols : (i+1)*cols]
-	}
+	n := len(rows)
 
 	exp := explain.NewTreeExplainer(ir.Forest)
-	names := ir.FeatureNames
-	if len(names) == 0 {
-		names = featureNamesOf(dm)
-	}
 	featureNameAt := func(j int) string {
 		if j < len(names) && names[j] != "" {
 			return names[j]
@@ -483,16 +478,4 @@ func explainDump(ir *model.ModelIR, dumpFormat, dataPath, naPolicy, labelCol, dr
 	default:
 		return errUsage(fmt.Sprintf("未知 --dump-format %q（支持 json|text|dot）", dumpFormat))
 	}
-}
-
-func writeRawTextOrStdout(path, content string) error {
-	if !strings.HasSuffix(content, "\n") {
-		content += "\n"
-	}
-	if path == "" || path == "-" {
-		_, err := os.Stdout.WriteString(content)
-		return err
-	}
-	_ = os.MkdirAll(filepath.Dir(path), 0o755)
-	return os.WriteFile(path, []byte(content), 0o644)
 }

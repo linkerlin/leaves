@@ -1,6 +1,10 @@
 package data
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/linkerlin/leaves/v2/internal/safemath"
+)
 
 // CSR 训练期 CSR 矩阵（缺失特征视为 0）。
 type CSR struct {
@@ -14,12 +18,17 @@ type CSR struct {
 
 // NewCSR 创建 CSR 矩阵。
 func NewCSR(indptr, cols []int, vals []float64, numCol int, labels []float64, weights []float64) (*CSR, error) {
-	rows := len(indptr) - 1
-	if rows < 0 {
-		return nil, fmt.Errorf("data: invalid indptr")
+	rows, err := safemath.ValidateCSR(indptr, cols, vals)
+	if err != nil {
+		return nil, fmt.Errorf("data: %w", err)
 	}
 	if numCol <= 0 {
 		return nil, fmt.Errorf("data: invalid cols %d", numCol)
+	}
+	for j, c := range cols {
+		if c < 0 || c >= numCol {
+			return nil, fmt.Errorf("data: csr cols[%d]=%d out of range [0,%d)", j, c, numCol)
+		}
 	}
 	if labels != nil && len(labels) != rows {
 		return nil, fmt.Errorf("data: labels len %d != rows %d", len(labels), rows)
@@ -45,12 +54,11 @@ func (c *CSR) Row(row int, buf []float64) error {
 		return fmt.Errorf("data: row %d out of range", row)
 	}
 	if cap(buf) < c.ColsN {
-		buf = make([]float64, c.ColsN)
-	} else {
-		buf = buf[:c.ColsN]
-		for i := range buf {
-			buf[i] = 0
-		}
+		return fmt.Errorf("data: row buffer cap %d < cols %d", cap(buf), c.ColsN)
+	}
+	buf = buf[:c.ColsN]
+	for i := range buf {
+		buf[i] = 0
 	}
 	start := c.Indptr[row]
 	end := c.Indptr[row+1]

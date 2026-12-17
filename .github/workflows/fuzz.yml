@@ -15,12 +15,14 @@ permissions:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
+    env:
+      LEAVES_BORN_GPU: "0"
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.0"
+          go-version: "1.26.x"
           cache-dependency-path: go.sum
 
       - name: io (model loading)

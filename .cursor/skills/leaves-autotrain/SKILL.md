@@ -114,7 +114,7 @@ leaves publish --model m.leaves.json --out-dir release/v1 `
 | 多分类 | `multi:softmax`（+`--num-class`） | `mlogloss` | 否 |
 | 计数 | `count:poisson` | `rmse` | 否 |
 | 零膨胀/保险 | `reg:tweedie` | `rmse` | 否 |
-| 生存 | `survival:cox` | `cox-nloglik`（无则 `rmse`） | 否 |
+| 生存 | `survival:cox` | `cox-nloglik` | 否 |
 | 排序 | `rank:ndcg` | `ndcg@10` | 是 |
 
 > 排序数据须为 `qid label feat...` 的 ranking TSV（同 qid 行相邻）；非排序用 CSV/LIBSVM。

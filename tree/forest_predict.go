@@ -1,37 +1,61 @@
 package tree
 
-// ForestMargins 计算各 output group 的 raw margin（含 BaseScore）。
-func ForestMargins(f *ForestIR, fvals []float64, nEstimators int) []float64 {
+// ForestMarginsInto 将各 output group 的 raw margin（含 BaseScore）直接写入 dst[0:g]，避免堆分配。
+func ForestMarginsInto(f *ForestIR, fvals []float64, nEstimators int, dst []float64) {
 	if f == nil {
-		return nil
+		return
 	}
 	g := f.NumOutputGroups
 	if g <= 0 {
 		g = 1
 	}
-	out := make([]float64, g)
+	if len(dst) < g {
+		return
+	}
 	for k := 0; k < g; k++ {
-		out[k] = classBaseScore(f, k)
+		dst[k] = classBaseScore(f, k)
 	}
 
 	nEst := adjustNEstimators(f, nEstimators)
 	if nEst <= 0 {
-		return out
+		return
 	}
 
 	if len(f.IterationIndptr) > 1 {
+		var stackCounts [16]int
+		var counts []int
+		if f.AverageOutput {
+			if g <= len(stackCounts) {
+				counts = stackCounts[:g]
+			} else {
+				counts = make([]int, g)
+			}
+		}
 		for iter := 0; iter < nEst; iter++ {
 			if iter+1 >= len(f.IterationIndptr) {
 				break
 			}
 			for ti := f.IterationIndptr[iter]; ti < f.IterationIndptr[iter+1]; ti++ {
-				addTreeToMargins(out, f, ti, fvals, 1.0)
+				addTreeToMargins(dst[:g], f, ti, fvals, 1.0)
+				if f.AverageOutput && ti >= 0 && ti < len(f.Trees) {
+					t := &f.Trees[ti]
+					if t.OutputDim > 1 {
+						for d := 0; d < t.OutputDim && d < g; d++ {
+							counts[d]++
+						}
+					} else {
+						k := forestTreeClassIndex(f, ti)
+						if k >= 0 && k < g {
+							counts[k]++
+						}
+					}
+				}
 			}
 		}
 		if f.AverageOutput {
-			scaleExceptBase(f, out, 1.0/float64(nEst))
+			scaleExceptBasePerGroup(f, dst[:g], counts)
 		}
-		return out
+		return
 	}
 
 	coef := 1.0
@@ -44,9 +68,22 @@ func ForestMargins(f *ForestIR, fvals []float64, nEstimators int) []float64 {
 			if treeIdx >= len(f.Trees) {
 				continue
 			}
-			addTreeToMargins(out, f, treeIdx, fvals, coef)
+			addTreeToMargins(dst[:g], f, treeIdx, fvals, coef)
 		}
 	}
+}
+
+// ForestMargins 计算各 output group 的 raw margin（含 BaseScore）。
+func ForestMargins(f *ForestIR, fvals []float64, nEstimators int) []float64 {
+	if f == nil {
+		return nil
+	}
+	g := f.NumOutputGroups
+	if g <= 0 {
+		g = 1
+	}
+	out := make([]float64, g)
+	ForestMarginsInto(f, fvals, nEstimators, out)
 	return out
 }
 
@@ -81,6 +118,11 @@ func weightDrop(f *ForestIR, treeIdx int) float64 {
 	return 1.0
 }
 
+// ForestTreeClassIndex 返回树所属 output group。
+func ForestTreeClassIndex(f *ForestIR, treeIdx int) int {
+	return forestTreeClassIndex(f, treeIdx)
+}
+
 func forestTreeClassIndex(f *ForestIR, treeIdx int) int {
 	if f == nil || f.NumOutputGroups <= 0 {
 		return 0
@@ -98,7 +140,14 @@ func addTreeToMargins(out []float64, f *ForestIR, treeIdx int, fvals []float64, 
 	t := &f.Trees[treeIdx]
 	w := weightDrop(f, treeIdx) * coef
 	if t.OutputDim > 1 {
-		vec := treeVectorMargin(t, fvals)
+		var stackBuf [16]float64
+		var vec []float64
+		if t.OutputDim <= len(stackBuf) {
+			vec = stackBuf[:t.OutputDim]
+		} else {
+			vec = make([]float64, t.OutputDim)
+		}
+		treeVectorMarginInto(t, fvals, vec)
 		for d := 0; d < len(vec) && d < len(out); d++ {
 			out[d] += vec[d] * w
 		}
@@ -110,10 +159,82 @@ func addTreeToMargins(out []float64, f *ForestIR, treeIdx int, fvals []float64, 
 	}
 }
 
-func scaleExceptBase(f *ForestIR, out []float64, scale float64) {
+func scaleExceptBasePerGroup(f *ForestIR, out []float64, counts []int) {
 	for k := range out {
-		base := classBaseScore(f, k)
-		out[k] = base + (out[k]-base)*scale
+		if k < len(counts) && counts[k] > 0 {
+			base := classBaseScore(f, k)
+			out[k] = base + (out[k]-base)/float64(counts[k])
+		}
+	}
+}
+
+// ForestTreeAverageDenom 返回在 AverageOutput 开启时 treeIdx 所在 output group 的平均除数。
+func ForestTreeAverageDenom(f *ForestIR, treeIdx int) float64 {
+	if f == nil || !f.AverageOutput {
+		return 1.0
+	}
+	if len(f.IterationIndptr) <= 1 {
+		nEst := f.NEstimators()
+		if nEst <= 0 {
+			return 1.0
+		}
+		return float64(nEst)
+	}
+	targetClass := 0
+	isVec := treeIdx >= 0 && treeIdx < len(f.Trees) && f.Trees[treeIdx].OutputDim > 1
+	if !isVec {
+		targetClass = forestTreeClassIndex(f, treeIdx)
+	}
+	count := 0
+	nEst := f.NEstimators()
+	for iter := 0; iter < nEst && iter+1 < len(f.IterationIndptr); iter++ {
+		for ti := f.IterationIndptr[iter]; ti < f.IterationIndptr[iter+1]; ti++ {
+			if ti < 0 || ti >= len(f.Trees) {
+				continue
+			}
+			t := &f.Trees[ti]
+			if t.OutputDim > 1 {
+				if isVec || (targetClass >= 0 && targetClass < t.OutputDim) {
+					count++
+				}
+			} else if !isVec && forestTreeClassIndex(f, ti) == targetClass {
+				count++
+			}
+		}
+	}
+	if count <= 0 {
+		return 1.0
+	}
+	return float64(count)
+}
+
+func treeVectorMarginInto(t *TreeIR, fvals []float64, dst []float64) {
+	if t == nil {
+		return
+	}
+	dim := t.OutputDim
+	if dim <= 0 {
+		dim = 1
+	}
+	if len(dst) < dim {
+		return
+	}
+	if t.NumNodes == 0 {
+		for d := 0; d < dim && d < len(t.LeafValue); d++ {
+			dst[d] = t.LeafValue[d]
+		}
+		return
+	}
+	leafNode := walkTree(t, fvals)
+	if leafNode >= 0 {
+		return
+	}
+	leafIdx := int(^leafNode)
+	base := leafIdx * dim
+	for d := 0; d < dim; d++ {
+		if base+d >= 0 && base+d < len(t.LeafValue) {
+			dst[d] = t.LeafValue[base+d]
+		}
 	}
 }
 
@@ -126,14 +247,9 @@ func treeVectorMargin(t *TreeIR, fvals []float64) []float64 {
 	if dim <= 0 {
 		dim = 1
 	}
-	if t.NumNodes == 0 {
-		out := make([]float64, dim)
-		for d := 0; d < dim && d < len(t.LeafValue); d++ {
-			out[d] = t.LeafValue[d]
-		}
-		return out
-	}
-	return treeLeafVector(t, walkTree(t, fvals))
+	out := make([]float64, dim)
+	treeVectorMarginInto(t, fvals, out)
+	return out
 }
 
 func predictTreeScalar(t *TreeIR, fvals []float64) float64 {
@@ -147,35 +263,53 @@ func predictTreeScalar(t *TreeIR, fvals []float64) float64 {
 }
 
 func walkTree(t *TreeIR, fvals []float64) int32 {
-	nodeIdx := int32(0)
-	for {
-		leftIsLeaf := t.LeftChild[nodeIdx] < 0
-		rightIsLeaf := t.RightChild[nodeIdx] < 0
-		goLeft := treeDecision(t, int(nodeIdx), fvals)
-		if goLeft {
-			if leftIsLeaf {
-				return t.LeftChild[nodeIdx]
-			}
-			nodeIdx = t.LeftChild[nodeIdx]
-		} else {
-			if rightIsLeaf {
-				return t.RightChild[nodeIdx]
-			}
-			nodeIdx = t.RightChild[nodeIdx]
-		}
+	if t == nil || t.NumNodes <= 0 {
+		return ^int32(0)
 	}
+	nodeIdx := int32(0)
+	for step := 0; step < t.NumNodes; step++ {
+		if nodeIdx < 0 || int(nodeIdx) >= len(t.LeftChild) || int(nodeIdx) >= len(t.RightChild) {
+			return 0
+		}
+		leftChild := t.LeftChild[nodeIdx]
+		rightChild := t.RightChild[nodeIdx]
+		goLeft := treeDecision(t, int(nodeIdx), fvals)
+		var next int32
+		if goLeft {
+			next = leftChild
+		} else {
+			next = rightChild
+		}
+		if next < 0 {
+			return next
+		}
+		nodeIdx = next
+	}
+	return 0
+}
+
+// TreeLeafScalar 安全提取叶节点第 0 维标量值（含 OutputDim > 1 边界校验）。
+func TreeLeafScalar(t *TreeIR, leafNode int32) float64 {
+	return treeLeafScalar(t, leafNode)
 }
 
 func treeLeafScalar(t *TreeIR, leafNode int32) float64 {
-	if leafNode >= 0 {
+	if leafNode >= 0 || t == nil {
 		return 0
 	}
 	leafIdx := int(^leafNode)
-	if leafIdx < 0 || leafIdx >= len(t.LeafValue) {
+	if leafIdx < 0 {
 		return 0
 	}
 	if t.OutputDim > 1 {
-		return t.LeafValue[leafIdx*t.OutputDim]
+		idx := leafIdx * t.OutputDim
+		if idx < 0 || idx >= len(t.LeafValue) {
+			return 0
+		}
+		return t.LeafValue[idx]
+	}
+	if leafIdx >= len(t.LeafValue) {
+		return 0
 	}
 	return t.LeafValue[leafIdx]
 }

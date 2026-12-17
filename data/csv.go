@@ -132,6 +132,8 @@ func FromCSVReader(r io.Reader, opts CSVOptions) (*Dense, error) {
 	nanCells := 0
 	catMaps := make(map[string]map[string]float64)
 	catColIdx := make(map[string]int)
+	var rawCatTokens [][]string // 仅在 AutoEncodeCats 启用且列包含特征时记录每行原始字符串，防止混合列（前数字后文本）编码冲突
+	catTriggered := make(map[int]bool)
 	for {
 		rec, err := reader.Read()
 		if err == io.EOF {
@@ -170,7 +172,7 @@ func FromCSVReader(r io.Reader, opts CSVOptions) (*Dense, error) {
 			colsResolved = true
 		}
 
-		feats, label, hasLabel, idVal, weightVal, rowNaNs, miss, perr := parseCSVRecordWithCats(rec, skip, resolvedOpts, policy, idColIdx, weightColIdx, fnames, catMaps, catColIdx)
+		feats, rowRaw, label, hasLabel, idVal, weightVal, rowNaNs, miss, perr := parseCSVRecordWithCats(rec, skip, resolvedOpts, policy, idColIdx, weightColIdx, fnames, catMaps, catColIdx, catTriggered)
 		if perr != nil {
 			return nil, fmt.Errorf("data: line %d: %w", lineNo, perr)
 		}
@@ -185,12 +187,18 @@ func FromCSVReader(r io.Reader, opts CSVOptions) (*Dense, error) {
 			continue
 		}
 		rows = append(rows, feats)
+		if resolvedOpts.AutoEncodeCats {
+			rawCatTokens = append(rawCatTokens, rowRaw)
+		}
 		nanCells += rowNaNs
 		if resolvedOpts.HasLabelColumn && resolvedOpts.LabelCol >= 0 {
 			if !hasLabel {
 				// 标签列越界等：与缺失同等处理
 				if policy == NAPolicySkipRow {
 					rows = rows[:len(rows)-1]
+					if resolvedOpts.AutoEncodeCats && len(rawCatTokens) > 0 {
+						rawCatTokens = rawCatTokens[:len(rawCatTokens)-1]
+					}
 					nanCells -= rowNaNs
 					skipped++
 					continue
@@ -212,41 +220,69 @@ func FromCSVReader(r io.Reader, opts CSVOptions) (*Dense, error) {
 		}
 		return nil, fmt.Errorf("data: csv empty")
 	}
-	// WP-31：对新发现的字符串类别列按字典序重映射为确定性 0, 1, 2...
-	for featKey, m := range catMaps {
-		featIdx, ok := catColIdx[featKey]
-		if !ok || len(m) == 0 {
+	cols := len(rows[0])
+	// WP-31：对混合列/字符列统一依据全量非空原始 token 按字典序从 0,1,2... 重编码，并标记 FeatureCategorical
+	catFeatureCols := make([]bool, cols)
+	for featIdx := range catTriggered {
+		if featIdx < 0 || featIdx >= cols {
 			continue
 		}
-		tokens := make([]string, 0, len(m))
-		for tok := range m {
+		featKey := fmt.Sprintf("f%d", featIdx)
+		if featIdx < len(fnames) && fnames[featIdx] != "" {
+			featKey = fnames[featIdx]
+		}
+		tokSet := make(map[string]struct{})
+		for r := range rows {
+			if featIdx < len(rawCatTokens[r]) && !IsMissingCell(rawCatTokens[r][featIdx]) {
+				tokSet[rawCatTokens[r][featIdx]] = struct{}{}
+			}
+		}
+		if len(tokSet) == 0 {
+			continue
+		}
+		tokens := make([]string, 0, len(tokSet))
+		for tok := range tokSet {
 			tokens = append(tokens, tok)
 		}
 		sort.Strings(tokens)
-		remap := make(map[float64]float64, len(tokens))
 		sortedMap := make(map[string]float64, len(tokens))
-		for newIdx, tok := range tokens {
-			oldVal := m[tok]
-			remap[oldVal] = float64(newIdx)
-			sortedMap[tok] = float64(newIdx)
+		for code, tok := range tokens {
+			sortedMap[tok] = float64(code)
 		}
 		for r := range rows {
-			if featIdx < len(rows[r]) && !math.IsNaN(rows[r][featIdx]) {
-				if nv, exists := remap[rows[r][featIdx]]; exists {
-					rows[r][featIdx] = nv
-				}
+			if featIdx < len(rawCatTokens[r]) && !IsMissingCell(rawCatTokens[r][featIdx]) {
+				rows[r][featIdx] = sortedMap[rawCatTokens[r][featIdx]]
 			}
 		}
 		catMaps[featKey] = sortedMap
+		catFeatureCols[featIdx] = true
 	}
-	// 合并预置的 CategoryMaps（若有）
+	// 合并预置的 CategoryMaps（若有），并将相应特征标记为类别列
+	matchedOptKeys := make(map[string]bool)
+	for featIdx := 0; featIdx < cols; featIdx++ {
+		if len(opts.CategoryMaps) == 0 {
+			break
+		}
+		featKey := fmt.Sprintf("f%d", featIdx)
+		if featIdx < len(fnames) && fnames[featIdx] != "" {
+			featKey = fnames[featIdx]
+		}
+		if m, mk, ok := lookupCategoryMap(opts.CategoryMaps, featKey, featIdx); ok && m != nil {
+			catFeatureCols[featIdx] = true
+			matchedOptKeys[mk] = true
+			if _, exists := catMaps[featKey]; !exists {
+				catMaps[featKey] = m
+			}
+		}
+	}
 	for k, v := range opts.CategoryMaps {
+		if matchedOptKeys[k] {
+			continue
+		}
 		if _, exists := catMaps[k]; !exists {
 			catMaps[k] = v
 		}
 	}
-
-	cols := len(rows[0])
 	vals := make([]float64, len(rows)*cols)
 	for i, row := range rows {
 		if len(row) != cols {
@@ -274,6 +310,21 @@ func FromCSVReader(r io.Reader, opts CSVOptions) (*Dense, error) {
 	d.IDName = idColName
 	d.IDValues = idValues
 	d.WeightName = weightColName
+	hasAnyCat := false
+	for _, isCat := range catFeatureCols {
+		if isCat {
+			hasAnyCat = true
+			break
+		}
+	}
+	if hasAnyCat {
+		d.FT = make([]FeatureType, cols)
+		for idx, isCat := range catFeatureCols {
+			if isCat {
+				d.FT[idx] = FeatureCategorical
+			}
+		}
+	}
 	if len(catMaps) > 0 {
 		d.CategoryMaps = catMaps
 	}
@@ -428,12 +479,18 @@ func resolveCSVColumnOptions(opts CSVOptions, header []string, numCols int, skip
 
 // fromCSVMultiTarget 末 nTrail 列为多目标标签，其余为特征。
 func fromCSVMultiTarget(reader *csv.Reader, opts CSVOptions, policy string, nTrail int) (*Dense, error) {
+	skip := make(map[int]bool)
+	for _, c := range opts.SkipCols {
+		skip[c] = true
+	}
 	var featRows [][]float64
 	var targetRows [][]float64
+	var headerCols []string
 	var fnames []string
 	first := true
 	lineNo := 0
 	skipped := 0
+	nanCells := 0
 	for {
 		rec, err := reader.Read()
 		if err == io.EOF {
@@ -447,8 +504,29 @@ func fromCSVMultiTarget(reader *csv.Reader, opts CSVOptions, policy string, nTra
 			if len(rec) <= nTrail {
 				return nil, fmt.Errorf("data: multi-target needs >%d columns, got %d", nTrail, len(rec))
 			}
+			headerCols = make([]string, len(rec))
+			for i, s := range rec {
+				headerCols[i] = strings.TrimSpace(s)
+			}
+			for _, raw := range opts.DropColNames {
+				for _, part := range strings.Split(raw, ",") {
+					part = strings.TrimSpace(part)
+					if part == "" {
+						continue
+					}
+					idx, _, rerr := resolveColSpec(part, headerCols, len(rec))
+					if rerr != nil {
+						return nil, rerr
+					}
+					if idx < len(rec)-nTrail {
+						skip[idx] = true
+					}
+				}
+			}
 			for i := 0; i < len(rec)-nTrail; i++ {
-				fnames = append(fnames, strings.TrimSpace(rec[i]))
+				if !skip[i] {
+					fnames = append(fnames, headerCols[i])
+				}
 			}
 			first = false
 			continue
@@ -457,24 +535,33 @@ func fromCSVMultiTarget(reader *csv.Reader, opts CSVOptions, policy string, nTra
 		if len(rec) <= nTrail {
 			return nil, fmt.Errorf("data: line %d: need >%d cols for multi-target, got %d", lineNo, nTrail, len(rec))
 		}
-		nFeat := len(rec) - nTrail
-		feats := make([]float64, nFeat)
+		nRawFeat := len(rec) - nTrail
+		feats := make([]float64, 0, nRawFeat)
 		tg := make([]float64, nTrail)
 		miss := false
+		rowNaNs := 0
 		for i := 0; i < len(rec); i++ {
+			if i < nRawFeat && skip[i] {
+				continue
+			}
 			cell := strings.TrimSpace(rec[i])
 			if IsMissingCell(cell) {
+				if i < nRawFeat && policy == NAPolicyNaN {
+					feats = append(feats, math.NaN())
+					rowNaNs++
+					continue
+				}
 				miss = true
 				break
 			}
 			v, e := strconv.ParseFloat(cell, 64)
-			if e != nil {
-				return nil, fmt.Errorf("data: line %d col %d %q: non-numeric: %w", lineNo, i, cell, e)
+			if e != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf("data: line %d col %d %q: invalid numeric value", lineNo, i, cell)
 			}
-			if i < nFeat {
-				feats[i] = v
+			if i < nRawFeat {
+				feats = append(feats, v)
 			} else {
-				tg[i-nFeat] = v
+				tg[i-nRawFeat] = v
 			}
 		}
 		if miss {
@@ -482,10 +569,11 @@ func fromCSVMultiTarget(reader *csv.Reader, opts CSVOptions, policy string, nTra
 				skipped++
 				continue
 			}
-			return nil, fmt.Errorf("data: line %d: missing value; use na-policy=skip-row", lineNo)
+			return nil, fmt.Errorf("data: line %d: missing value; use na-policy=skip-row or na-policy=nan", lineNo)
 		}
 		featRows = append(featRows, feats)
 		targetRows = append(targetRows, tg)
+		nanCells += rowNaNs
 	}
 	if len(featRows) == 0 {
 		return nil, fmt.Errorf("data: csv empty (multi-target)")
@@ -505,7 +593,9 @@ func fromCSVMultiTarget(reader *csv.Reader, opts CSVOptions, policy string, nTra
 		return nil, err
 	}
 	d.FNames = fnames
+	d.HeaderCols = headerCols
 	d.SkippedRows = skipped
+	d.NaNCells = nanCells
 	return d, nil
 }
 
@@ -520,34 +610,35 @@ func parseCSVRecordWithCats(
 	fnames []string,
 	catMaps map[string]map[string]float64,
 	catColIdx map[string]int,
-) (feats []float64, label float64, hasLabel bool, idVal string, weightVal float64, rowNaNs int, miss bool, err error) {
+	catTriggered map[int]bool,
+) (feats []float64, rawTokens []string, label float64, hasLabel bool, idVal string, weightVal float64, rowNaNs int, miss bool, err error) {
 	weightVal = 1.0
 	for i, s := range rec {
 		cell := strings.TrimSpace(s)
 		if skip[i] {
 			if idColIdx >= 0 && i == idColIdx {
 				if cell == "" {
-					return nil, 0, false, "", 1.0, 0, true, nil
+					return nil, nil, 0, false, "", 1.0, 0, true, nil
 				}
 				idVal = cell
 			}
 			if weightColIdx >= 0 && i == weightColIdx {
 				if IsMissingCell(cell) {
-					return nil, 0, false, "", 1.0, 0, true, nil
+					return nil, nil, 0, false, "", 1.0, 0, true, nil
 				}
 				w, e := strconv.ParseFloat(cell, 64)
 				if e != nil || math.IsNaN(w) || math.IsInf(w, 0) || w < 0 {
-					return nil, 0, false, "", 1.0, 0, false, fmt.Errorf("weight col %d %q: must be non-negative finite number", i, s)
+					return nil, nil, 0, false, "", 1.0, 0, false, fmt.Errorf("weight col %d %q: must be non-negative finite number", i, s)
 				}
 				weightVal = w
 			}
 			if opts.HasLabelColumn && i == opts.LabelCol {
 				if IsMissingCell(cell) {
-					return nil, 0, false, "", 1.0, 0, true, nil
+					return nil, nil, 0, false, "", 1.0, 0, true, nil
 				}
 				v, e := strconv.ParseFloat(cell, 64)
-				if e != nil {
-					return nil, 0, false, "", 1.0, 0, false, fmt.Errorf("label col %d %q: %w", i, s, e)
+				if e != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+					return nil, nil, 0, false, "", 1.0, 0, false, fmt.Errorf("label col %d %q: must be finite number", i, s)
 				}
 				label = v
 				hasLabel = true
@@ -559,21 +650,19 @@ func parseCSVRecordWithCats(
 		if featIdx < len(fnames) && fnames[featIdx] != "" {
 			featKey = fnames[featIdx]
 		}
+		if opts.AutoEncodeCats {
+			rawTokens = append(rawTokens, cell)
+		}
 		if IsMissingCell(cell) {
 			if policy == NAPolicyNaN {
 				feats = append(feats, math.NaN())
 				rowNaNs++
 				continue
 			}
-			return nil, 0, false, "", 1.0, 0, true, nil
+			return nil, nil, 0, false, "", 1.0, 0, true, nil
 		}
-		// 若该列在预置 CategoryMaps 中已声明为类别列，优先查表（防止数值型字符串 token 如 "001" 被当连续数或不一致处理）
 		if len(opts.CategoryMaps) > 0 {
-			cmap := opts.CategoryMaps[featKey]
-			if cmap == nil {
-				cmap = opts.CategoryMaps[fmt.Sprintf("f%d", featIdx)]
-			}
-			if cmap != nil {
+			if cmap, _, ok := lookupCategoryMap(opts.CategoryMaps, featKey, featIdx); ok && cmap != nil {
 				if v, ok := cmap[cell]; ok {
 					feats = append(feats, v)
 				} else {
@@ -586,6 +675,7 @@ func parseCSVRecordWithCats(
 		v, e := strconv.ParseFloat(cell, 64)
 		if e != nil {
 			if opts.AutoEncodeCats {
+				catTriggered[featIdx] = true
 				m := catMaps[featKey]
 				if m == nil {
 					m = make(map[string]float64)
@@ -600,9 +690,37 @@ func parseCSVRecordWithCats(
 				feats = append(feats, code)
 				continue
 			}
-			return nil, 0, false, "", 1.0, 0, false, fmt.Errorf("col %d %q: non-numeric: %w", i, s, e)
+			return nil, nil, 0, false, "", 1.0, 0, false, fmt.Errorf("col %d %q: non-numeric: %w", i, s, e)
+		}
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, nil, 0, false, "", 1.0, 0, false, fmt.Errorf("col %d %q: non-finite numeric value", i, s)
 		}
 		feats = append(feats, v)
 	}
-	return feats, label, hasLabel, idVal, weightVal, rowNaNs, false, nil
+	return feats, rawTokens, label, hasLabel, idVal, weightVal, rowNaNs, false, nil
+}
+
+func lookupCategoryMap(maps map[string]map[string]float64, featKey string, featIdx int) (map[string]float64, string, bool) {
+	if len(maps) == 0 {
+		return nil, "", false
+	}
+	if m, ok := maps[featKey]; ok && m != nil {
+		return m, featKey, true
+	}
+	fKey := fmt.Sprintf("f%d", featIdx)
+	if m, ok := maps[fKey]; ok && m != nil {
+		return m, fKey, true
+	}
+	var bestKey string
+	for k, m := range maps {
+		if m != nil && strings.EqualFold(k, featKey) {
+			if bestKey == "" || k < bestKey {
+				bestKey = k
+			}
+		}
+	}
+	if bestKey != "" {
+		return maps[bestKey], bestKey, true
+	}
+	return nil, "", false
 }

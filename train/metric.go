@@ -23,6 +23,8 @@ func evalMetricFor(cfg Config, numGroups int) (metrics.Metric, error) {
 			}
 		case ObjectivePoisson, ObjectiveGamma:
 			name = EvalRMSE
+		case ObjectiveSurvivalCox:
+			name = EvalCoxNLogLik
 		default:
 			name = EvalRMSE
 		}
@@ -47,6 +49,12 @@ func evaluateTrainMetric(l *Learner, labels, preds []float64, dm data.Matrix) (f
 		return 0, nil
 	}
 	groups := groupsFromMatrix(dm)
+	if _, isCox := l.metric.(metrics.CoxNLogLik); isCox && len(groups) > 0 {
+		return 0, fmt.Errorf("train: cox-nloglik is defined on the whole risk set, not per group")
+	}
+	if dm != nil && len(dm.Weights()) > 0 {
+		return metrics.EvaluateWeighted(l.metric, labels, preds, dm.Weights(), groups)
+	}
 	return metrics.Evaluate(l.metric, labels, preds, groups)
 }
 

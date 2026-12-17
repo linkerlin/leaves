@@ -7,8 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"runtime/debug"
 	"strings"
+)
+
+// Version / Commit / BuildDate may be populated at link time via -ldflags.
+var (
+	Version   = ""
+	Commit    = ""
+	BuildDate = ""
 )
 
 const usage = `control — recsys 推荐生产闭环控制面 CLI
@@ -20,12 +29,13 @@ const usage = `control — recsys 推荐生产闭环控制面 CLI
   control snapshot   -workspace DIR -out snapshot.json -snapshot-id ID -purpose train|eval|release -time-start T -time-end T [-legacy] [-created-at T]
   control split      -events events.jsonl -train-end T -val-start T -test-start T -out-dir DIR
   control eval       -workspace DIR -thresholds th.json [-out evaluation.json] [-recall-k 100] [-ndcg-k 10] [-deck-size 10] [-max-same-tag 3] [-leak-count 0] [-event-count 0]
-  control from-deal  -workspace DIR -ledger ledger.jsonl -model-version V -policy-version P -occurred-at T [-feature-schema-hash H] [-candidate-set-id C]
+  control from-deal  -workspace DIR -ledger ledger.jsonl -model-version V -policy-version P -occurred-at T [-feature-schema-hash H] [-candidate-set-id C] [-batch-id B]
   control append-exposure -ledger L -in exposures.jsonl
   control append-feedback -ledger L -in feedback.jsonl
-  control replay     -ledger L -out samples.jsonl [-report replay_report.json] [-window 24h] [-negative impressed_no_feed|none] [-positive-threshold F]
-  control monitor    -ledger L -workspace DIR -window-start T -window-end T [-thresholds th.json] [-triggers tr.json] [-out monitor_report.json] [-fired fired.jsonl] [-deck-size 10] [-max-same-tag 3]
+  control replay     -ledger L -out samples.jsonl [-report replay_report.json] [-window 24h] [-negative impressed_no_feed|none] [-positive-threshold F] [-as-of T]
+  control monitor    -ledger L -workspace DIR -window-start T -window-end T [-thresholds th.json] [-triggers tr.json] [-state trigger_state.json] [-out monitor_report.json] [-fired fired.jsonl] [-deck-size 10] [-max-same-tag 3]
   control release    -state release_state.json -action candidate|approve|confirm-promote|observe|retrain|rollback|retire|status [-release-id R] [-evaluation evaluation.json] [-model m.leaves.json] [-run-id R] [-snapshot-id S] [-policy-version P] [-approver A] [-model-version V] [-reason REASON] [-at T]
+  control version
 
 T = RFC3339（如 2026-08-20T10:00:00Z）。全部输出为结构化文件；
 退出码: 0 成功 / 1 用法或 IO / 2 校验或内部错误。
@@ -42,7 +52,8 @@ func usageErr(format string, args ...any) error {
 }
 
 func exitCode(err error) int {
-	if errors.Is(err, errUsage) {
+	var pe *os.PathError
+	if errors.Is(err, errUsage) || errors.Is(err, os.ErrNotExist) || errors.As(err, &pe) || errors.Is(err, io.EOF) {
 		return 1
 	}
 	return 2
@@ -101,6 +112,34 @@ func main() {
 		err = cmdMonitor(rest)
 	case "release":
 		err = cmdRelease(rest)
+	case "version":
+		doc := map[string]any{"go": "?", "version": "unknown"}
+		if bi, ok := debug.ReadBuildInfo(); ok {
+			doc["go"] = bi.GoVersion
+			if bi.Main.Version != "" {
+				doc["version"] = bi.Main.Version
+			}
+			for _, s := range bi.Settings {
+				if s.Key == "vcs.revision" && s.Value != "" {
+					doc["commit"] = s.Value
+				}
+			}
+		}
+		if Version != "" {
+			doc["version"] = Version
+		}
+		if Commit != "" {
+			doc["commit"] = Commit
+		}
+		if BuildDate != "" {
+			doc["build_date"] = BuildDate
+		}
+		b, mErr := json.MarshalIndent(doc, "", "  ")
+		if mErr != nil {
+			err = mErr
+		} else {
+			_, err = os.Stdout.Write(append(b, '\n'))
+		}
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 		return

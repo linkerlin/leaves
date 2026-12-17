@@ -1,9 +1,11 @@
 package booster
 
 import (
+	"math"
 	"testing"
 
 	"github.com/linkerlin/leaves/v2/data"
+	"github.com/linkerlin/leaves/v2/tree"
 	"github.com/linkerlin/leaves/v2/treebuilder"
 )
 
@@ -85,5 +87,41 @@ func TestGBLinearBoostPredictMargins(t *testing.T) {
 		if v != base {
 			t.Fatalf("out[%d] = %v want %v (zero-grad margins should equal base)", i, v, base)
 		}
+	}
+}
+
+func TestDARTForestModeDoesNotDecayUndroppedTrees(t *testing.T) {
+	f := &tree.ForestIR{
+		NumFeatures:     1,
+		NumOutputGroups: 1,
+		Trees:           make([]tree.TreeIR, 4), // 3 history + 1 newly added
+		WeightDrop:      []float64{1.0, 1.0, 1.0, 1.0},
+	}
+	// Only tree 0 was dropped; trees 1 and 2 were NOT dropped and must keep weight 1.0.
+	ApplyDARTNormalization(f, DARTConfig{RateDrop: 0.5, NormalizeType: "forest"}, []int{0}, 1)
+	if math.Abs(f.WeightDrop[1]-1.0) > 1e-12 || math.Abs(f.WeightDrop[2]-1.0) > 1e-12 {
+		t.Fatalf("undropped trees decayed in forest mode: %v", f.WeightDrop)
+	}
+}
+
+func TestGBLinearL2GradientAndNaNSafe(t *testing.T) {
+	// Start with non-zero weight w0=2.0, zero loss gradient, lambda=1.0, lr=1.0.
+	// True Newton step for 0.5*lambda*w^2 is delta = -(0 + lambda*w)/(sumH + lambda) < 0.
+	dm, err := data.NewDense([]float64{1.0, 1.0, math.NaN()}, 3, 1, []float64{0, 0, 0}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewGBLinear(1, 1, 0, GBLinearConfig{LearningRate: 1.0, Lambda: 1.0})
+	b.Linear().Weights[0] = 2.0
+	grad := []float64{0, 0, 0}
+	hess := []float64{1, 1, 1}
+	b.Boost(dm, grad, hess)
+	if b.Linear().Weights[0] >= 2.0 {
+		t.Fatalf("L2 penalty did not shrink non-zero weight: w=%v", b.Linear().Weights[0])
+	}
+	out := make([]float64, 3)
+	b.PredictMargins(dm, out)
+	if math.IsNaN(out[2]) || math.IsInf(out[2], 0) {
+		t.Fatalf("PredictMargins poisoned by NaN feature: %v", out)
 	}
 }

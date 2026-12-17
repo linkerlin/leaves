@@ -94,9 +94,17 @@ func parseXGBoostJSONBytes(data []byte) (*XGBoostLoadResult, error) {
 		return nil, err
 	}
 	if boosterName == "dart" && len(boosterWDRaw) > 0 {
-		if wd, err := parseFloatArray(boosterWDRaw); err == nil && len(wd) == len(forest.Trees) {
-			forest.WeightDrop = wd
+		wd, err := parseFloatArray(boosterWDRaw)
+		if err != nil {
+			return nil, fmt.Errorf("xgb json: invalid weight_drop: %w", err)
 		}
+		if len(wd) != len(forest.Trees) {
+			return nil, fmt.Errorf("xgb json: weight_drop len %d != num trees %d", len(wd), len(forest.Trees))
+		}
+		forest.WeightDrop = wd
+	}
+	if err := tree.ValidateForestIR(forest); err != nil {
+		return nil, fmt.Errorf("xgb json: invalid forest: %w", err)
 	}
 	adjustBaseScoreForObjective(objName, forest)
 
@@ -332,10 +340,10 @@ func parseGBTreeModel(raw json.RawMessage, lmp learnerModelParam, boosterName st
 		return nil, err
 	}
 
-	numFeatures := uint32(lmp.numFeatures)
-	if numFeatures == 0 {
-		return nil, fmt.Errorf("zero number of features")
+	if lmp.numFeatures <= 0 {
+		return nil, fmt.Errorf("invalid number of features %d", lmp.numFeatures)
 	}
+	numFeatures := uint32(lmp.numFeatures)
 
 	numOutputGroups := lmp.numClass
 	if numOutputGroups <= 0 {
@@ -346,6 +354,9 @@ func parseGBTreeModel(raw json.RawMessage, lmp learnerModelParam, boosterName st
 	}
 	if len(treeInfo) == 0 {
 		treeInfo = make([]int, len(trees))
+		for i := range treeInfo {
+			treeInfo[i] = i % numOutputGroups
+		}
 	}
 
 	forest := &tree.ForestIR{
@@ -371,9 +382,14 @@ func parseGBTreeModel(raw json.RawMessage, lmp learnerModelParam, boosterName st
 		weightDrop[i] = 1.0
 	}
 	if wdRaw, ok := obj["weight_drop"]; ok {
-		if wd, err := parseFloatArray(wdRaw); err == nil && len(wd) == len(trees) {
-			weightDrop = wd
+		wd, err := parseFloatArray(wdRaw)
+		if err != nil {
+			return nil, fmt.Errorf("xgb json: invalid model weight_drop: %w", err)
 		}
+		if len(wd) != len(trees) {
+			return nil, fmt.Errorf("xgb json: weight_drop len %d != num trees %d", len(wd), len(trees))
+		}
+		weightDrop = wd
 	}
 	forest.WeightDrop = weightDrop
 
@@ -387,13 +403,14 @@ func parseGBTreeModel(raw json.RawMessage, lmp learnerModelParam, boosterName st
 		if err != nil {
 			return nil, fmt.Errorf("tree %d: %w", i, err)
 		}
-		tir, err := tree.TreeIRFromXGBModel(tm, numFeatures)
+		tir, origToCompact, err := tree.TreeIRFromXGBModelWithMap(tm, numFeatures)
 		if err != nil {
 			return nil, fmt.Errorf("tree %d: %w", i, err)
 		}
 		if catMeta != nil {
-			tree.ApplyXGBCategoricalSplits(
+			tree.ApplyXGBCategoricalSplitsMapped(
 				tir,
+				origToCompact,
 				catMeta.splitType,
 				catMeta.categories,
 				catMeta.categoriesNodes,
@@ -462,8 +479,17 @@ func parseXGBTreeJSON(raw json.RawMessage) (*xgbin.TreeModel, *xgbTreeCatMeta, e
 		return nil, nil, err
 	}
 
+	if numNodes <= 0 {
+		return nil, nil, fmt.Errorf("invalid num_nodes %d", numNodes)
+	}
 	if len(lefts) != numNodes {
 		return nil, nil, fmt.Errorf("left_children size %d != num_nodes %d", len(lefts), numNodes)
+	}
+	if len(rights) != numNodes {
+		return nil, nil, fmt.Errorf("right_children size %d != num_nodes %d", len(rights), numNodes)
+	}
+	if len(conds) != numNodes {
+		return nil, nil, fmt.Errorf("split_conditions size %d != num_nodes %d", len(conds), numNodes)
 	}
 
 	nodes := make([]xgbin.Node, numNodes)
@@ -658,6 +684,9 @@ func parseBaseScore(raw json.RawMessage) (float64, []float64, error) {
 		s = strings.TrimSpace(s)
 		if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
 			inner := strings.TrimSpace(s[1 : len(s)-1])
+			if inner == "" {
+				return 0, nil, fmt.Errorf("empty base_score array")
+			}
 			parts := strings.Split(inner, ",")
 			scores := make([]float64, 0, len(parts))
 			for _, p := range parts {
@@ -668,8 +697,8 @@ func parseBaseScore(raw json.RawMessage) (float64, []float64, error) {
 				}
 				scores = append(scores, v)
 			}
-			if len(scores) == 1 {
-				return scores[0], scores, nil
+			if len(scores) == 0 {
+				return 0, nil, fmt.Errorf("empty base_score array")
 			}
 			return scores[0], scores, nil
 		}

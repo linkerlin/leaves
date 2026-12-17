@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
-	"time"
 
 	"github.com/linkerlin/leaves/v2/recsys"
 	"github.com/linkerlin/leaves/v2/recsys/deal"
@@ -74,12 +73,6 @@ func LoadDatasetFromFiles(interactionsPath, catalogPath string, seed int64, test
 	sort.Strings(trainUsers)
 	sort.Strings(testUsers)
 
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	for i := range raw {
-		if raw[i].Time.IsZero() {
-			raw[i].Time = base.Add(time.Duration(i) * time.Minute)
-		}
-	}
 	return synth.Dataset{
 		Raw:        raw,
 		Catalog:    catalog,
@@ -160,7 +153,8 @@ func RunFromDataset(w recsys.Workspace, ds synth.Dataset, cfg recsys.SmokeConfig
 	if err := recall.Validate(recallTrain, cfg.RecallSize); err != nil {
 		return Result{}, err
 	}
-	recallTest, err := recall.Run("test", testSamples, catalog, ds.FeatNames, prepRes.UserQIDs, recallCfg)
+	recallTestCfg := recall.Config{PerUser: cfg.RecallSize, HistorySamples: trainSamples}
+	recallTest, err := recall.Run("test", testSamples, catalog, ds.FeatNames, prepRes.UserQIDs, recallTestCfg)
 	if err != nil {
 		return Result{}, fmt.Errorf("pipeline: recall test: %w", err)
 	}
@@ -192,7 +186,7 @@ func RunFromDataset(w recsys.Workspace, ds synth.Dataset, cfg recsys.SmokeConfig
 	if err != nil {
 		return Result{}, err
 	}
-	recent := deal.RecentItems(testSamples)
+	recent := deal.RecentItems(trainSamples)
 	dealCfg := deal.Config{DeckSize: cfg.DeckSize, MaxSameTag: cfg.MaxSameTag}
 	dealRows, logs, err := deal.Run(scored, recent, dealCfg)
 	if err != nil {

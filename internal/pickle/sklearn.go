@@ -72,15 +72,20 @@ func (t *SklearnTree) Reduce(reduce Reduce) (err error) {
 		return err
 	}
 
-	if len(arr.Shape) != 1 && arr.Shape[0] != t.NOutputs {
+	if len(arr.Shape) != 1 || arr.Shape[0] != t.NOutputs {
 		return fmt.Errorf("expected 1 dim array with %d values (got: %v)", t.NOutputs, arr.Shape)
 	}
 	if arr.Type.Type != "i8" || !arr.Type.LittleEndinan {
 		return fmt.Errorf("expected ndtype \"i8\" little endian (got: %#v)", arr.Type)
 	}
-
+	if t.NOutputs < 0 || t.NOutputs > 1_000_000 {
+		return fmt.Errorf("invalid NOutputs %d", t.NOutputs)
+	}
 	t.Classes = make([]int, 0, t.NOutputs)
 	err = arr.Data.Iterate(8, func(b []byte) error {
+		if len(b) < 8 {
+			return fmt.Errorf("truncated i8 element")
+		}
 		t.Classes = append(t.Classes, int(binary.LittleEndian.Uint64(b)))
 		return nil
 	})
@@ -179,6 +184,9 @@ func (t *SklearnDecisionTreeRegressor) Build(build Build) (err error) {
 	if nClassesRaw.Type.Type != "i8" || !nClassesRaw.Type.LittleEndinan {
 		return fmt.Errorf("expected little endian i8, got (%#v)", nClassesRaw.Type)
 	}
+	if len(nClassesRaw.Data) < 8 {
+		return fmt.Errorf("truncated n_classes_ scalar (%d bytes)", len(nClassesRaw.Data))
+	}
 	t.NClasses = int(binary.LittleEndian.Uint64(nClassesRaw.Data))
 	t.MaxFeatures, err = dict.toInt("max_features_")
 	if err != nil {
@@ -268,15 +276,20 @@ func (t *SklearnGradientBoosting) Build(build Build) (err error) {
 		return err
 	}
 
-	if len(arr.Shape) != 1 && arr.Shape[0] != t.NClasses {
+	if len(arr.Shape) != 1 || arr.Shape[0] != t.NClasses {
 		return fmt.Errorf("expected 1 dim array with %d values (got: %v)", t.NClasses, arr.Shape)
 	}
 	if arr.Type.Type != "i8" || !arr.Type.LittleEndinan {
 		return fmt.Errorf("expected ndtype \"i8\" little endian (got: %#v)", arr.Type)
 	}
-
+	if t.NClasses < 0 || t.NClasses > 1_000_000 {
+		return fmt.Errorf("invalid NClasses %d", t.NClasses)
+	}
 	t.Classes = make([]int, 0, t.NClasses)
 	err = arr.Data.Iterate(8, func(b []byte) error {
+		if len(b) < 8 {
+			return fmt.Errorf("truncated class i8 element")
+		}
 		t.Classes = append(t.Classes, int(binary.LittleEndian.Uint64(b)))
 		return nil
 	})
@@ -363,6 +376,9 @@ func (e *SKlearnInitEstimator) Build(build Build) (err error) {
 		if numpyScalar.Type.Type != "f8" {
 			return fmt.Errorf("expected f8, got (%#v)", numpyScalar.Type)
 		}
+		if len(numpyScalar.Data) < 8 {
+			return fmt.Errorf("truncated f8 scalar (%d bytes)", len(numpyScalar.Data))
+		}
 		e.Prior = append(e.Prior, util.Float64FromBytes(numpyScalar.Data, numpyScalar.Type.LittleEndinan))
 	} else if e.Name == "PriorProbabilityEstimator" {
 		dict, err := toDict(build.Args)
@@ -381,10 +397,15 @@ func (e *SKlearnInitEstimator) Build(build Build) (err error) {
 		if numpyArray.Type.Type != "f8" {
 			return fmt.Errorf("expected f8, got (%#v)", numpyArray.Type)
 		}
-		_ = numpyArray.Data.Iterate(8, func(bytes []byte) error {
-			e.Prior = append(e.Prior, util.Float64FromBytes(bytes, numpyArray.Type.LittleEndinan))
+		if err := numpyArray.Data.Iterate(8, func(b []byte) error {
+			if len(b) < 8 {
+				return fmt.Errorf("truncated f8 prior element")
+			}
+			e.Prior = append(e.Prior, util.Float64FromBytes(b, numpyArray.Type.LittleEndinan))
 			return nil
-		})
+		}); err != nil {
+			return err
+		}
 	} else {
 		return fmt.Errorf("unknown init estimator class: %s", e.Name)
 	}

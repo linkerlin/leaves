@@ -1,7 +1,9 @@
 package tsvio
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/linkerlin/leaves/v2/recsys"
@@ -89,4 +91,47 @@ func TestReadInteractionsBadRow(t *testing.T) {
 	if _, err := ReadInteractions(p); err == nil {
 		t.Fatal("expected error")
 	}
+}
+
+func TestTSVIOLongLineEmptyTrailingTagAndRejectNonFinite(t *testing.T) {
+	dir := t.TempDir()
+	// Empty trailing Tag column + high precision score
+	p := filepath.Join(dir, "inter.tsv")
+	in := []recsys.Interaction{{User: "u1", Item: "i1", Score: 0.123456789012345, Tag: ""}}
+	if err := WriteInteractions(p, in); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadInteractions(p)
+	if err != nil {
+		t.Fatalf("ReadInteractions with trailing empty Tag failed: %v", err)
+	}
+	if got[0].Score != 0.123456789012345 {
+		t.Fatalf("precision loss: got %v want 0.123456789012345", got[0].Score)
+	}
+
+	// Reject NaN in TSV
+	bad := filepath.Join(dir, "nan.tsv")
+	if err := os.WriteFile(bad, []byte("User\tItem\tScore\tTag\nu1\ti1\tNaN\ta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadInteractions(bad); err == nil {
+		t.Fatal("expected ReadInteractions to reject NaN")
+	}
+
+	// Catalog line > 64KB
+	longHeader := make([]string, 5000)
+	longFeats := make([]float64, 5000)
+	for i := range longHeader {
+		longHeader[i] = "long_col_name_012345"
+		longFeats[i] = float64(i)
+	}
+	catPath := filepath.Join(dir, "wide_cat.tsv")
+	if err := WriteCatalog(catPath, longHeader, []recsys.CatalogItem{{Item: "i1", Tag: "t", Feats: longFeats}}); err != nil {
+		t.Fatal(err)
+	}
+	names, items, err := ReadCatalog(catPath)
+	if err != nil || len(names) != 5000 || len(items) != 1 {
+		t.Fatalf("wide catalog (>64KB) failed: names=%d items=%d err=%v", len(names), len(items), err)
+	}
+	_ = strings.Builder{}
 }

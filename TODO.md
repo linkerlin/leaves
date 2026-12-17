@@ -31,6 +31,36 @@
 
 > 新工作请在本节追加 `[ ]` 项。开发期默认无打开主线；案例 demo 可并列追加。
 
+### PROD-COX — Breslow 同时间风险集与 cox-nloglik（2026-12-17）
+
+- [x] 同时间事件按桶一次累计 hazard，梯度与加权偏似然有限差分一致，且与输入顺序无关（`PrepareCox` 按 `maxW` 缩放，`PartialNLL` 加回 `math.Log(prep.maxW)` 保持缩放不变性）
+- [x] `cox-nloglik` 成为 `survival:cox` 默认评估指标，与同一偏似然一致
+- [x] 独立盲评无未关闭的生产阻断项（Round 3 `objective/survival.go` 获 Pack B Rank #1 · Tier 1, 0 P0 / 0 P1），且本轮验收命令有实测记录
+
+### PROD-ROUND2 — 热更新所有权、账本提交边界与服务路径监狱（2026-12-17）
+
+- [x] `Ensemble.ReplaceEngine` 对已安装的同一引擎是空操作；`Close` 之后不能再装入新引擎；并发 `Reload` 按临界区顺序发布，慢加载不能盖掉后进入的加载
+- [x] 账本只把以换行结束的行当作已提交；`Open` 默认截断未换行的尾巴；追加前在文件锁内流式追上其他进程已写入的行（`replayStream`），避免同一 ID 写两次
+- [x] `StageDir` 用日志把「目标改名到备份、暂存目录改名为目标」两步之间的崩溃补完；追加失败时截断并 fsync 回原长度
+- [x] `/admin/reload` 在 `LEAVES_MODEL_ALLOW_DIR` 为空时拒绝；打开文件后按句柄最终路径再校验，并拷贝已打开的内容再加载；`Host.Close` 等待已退休槽上的在途请求
+- [x] 上述改动有失败用例，且对应包测试实际通过（`objective`、`model`、`fsatomic`、`ledger`、`docs`，以及 serving 的 config/handler/modelhost；`model`/`fsatomic`/`ledger`/`objective` 另有 `-race`）
+- [x] 独立复审无未关闭的生产阻断项，且 `go test ./...` 与构建产物验收有本轮实测记录
+
+### PROD-ROUND3 — 模块重构、全 CLI 校验加固、多轮双盲收敛与可复现验收（2026-12-17）
+
+- [x] 完成 `examples/serving-template`（HTTP 方法守卫、`*float64` 零预测保留、Bearer `Reload`、`LEAVES_MODEL_ALLOW_DIR` 与 `/proc/self/fd` 防逃逸）、`internal/{artifact,evolve,diag,autotune,dataset,evalcmp}` 与 `cmd/leaves` / `recsys/cmd/control` 全命令 `parseFlags` 严格校验与 `version` 注入
+- [x] 补齐 `scripts/{build.ps1,build.sh}` 与 `.github/workflows/{ci.yml,release.yml,fuzz.yml}`（`SOURCE_DATE_EPOCH` 可复现构建、三端矩阵、10 行 `SHA256SUMS.txt` 校验与 TAG 检查）
+- [x] 完成 Round 1 → Round 2 → Round 3/3b 独立双盲对照复审（`0 P0 blockers`，8 份重构样本中 6 份获 Tier 1 / 0 P1、2 份获 Tier 2 且均高于同包开源基线，全部 `80f635e` 原型列末位 Tier 3）
+- [x] 代码冻结后通过全量/竞态/WASM 门禁/Fuzz/零分配基准、两次可复现构建同哈希校验及在线 CLI + `leaves-serving` + `recsys-control` 冒烟（见 [`docs/production-acceptance-report.md`](docs/production-acceptance-report.md)）
+
+### PROD-HARDEN — 工业级生产可靠性重构、独立盲审与可复现发布工程（2026-12-16）
+
+- [x] 推理引擎 RCU 无锁排空、`checkedMulInt` 溢出防护、ONNX 三色图连通性/环检验与 XGBoost `<=` ULP 导出对齐
+- [x] 加权 Cox 二阶导公式修正与全目标/指标 `NaN`/`Inf` 防护、TreeSHAP 树结构越界与权重守恒加固、`treebuilder` 死代码清理
+- [x] `internal/fsatomic`、`recsys/*` fail-closed 契约、`cmd/leaves` 模块化拆薄及 `examples/serving-template` 并发与鉴权加固
+- [x] 多轮独立双盲评审收敛（Pack A/B/C/D 全部 `Production-Ready`，`0 P0 blockers`）
+- [x] 确定性构建脚本（`scripts/build.{ps1,sh}`）、CI/Release 工作流、[`docs/deployment-and-rollback.md`](docs/deployment-and-rollback.md) 与 [`docs/production-acceptance-report.md`](docs/production-acceptance-report.md)
+
 ### AG-ZENITH — 预测语义对齐与推理摘要、深度模型结构画像、脏数据切分容错与漂移审计、跨任务记忆联动（演进方案 §二十二 Phase 10，2026-11-05）
 
 - [x] **WP-45** `leaves predict` 全目标 Link 逆变换对齐（`count:poisson`/`reg:gamma`/`reg:tweedie` 指数变换 + CSV 概率/标签列输出）与 `--metrics` 模型推理统计摘要（`pred_min`/`pred_max`/`pred_mean`/`positive_rate`；AZ1）

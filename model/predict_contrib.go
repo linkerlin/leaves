@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"github.com/linkerlin/leaves/v2/explain"
+	"github.com/linkerlin/leaves/v2/internal/safemath"
 	"github.com/linkerlin/leaves/v2/predict"
 )
 
@@ -17,26 +18,38 @@ func isContribOutput(o predict.OutputKind) bool {
 	}
 }
 
-func contribOutputLen(nRows, nFeatures, nGroups int, output predict.OutputKind) int {
+func contribOutputLen(nRows, nFeatures, nGroups int, output predict.OutputKind) (int, bool) {
 	if nGroups <= 0 {
 		nGroups = 1
 	}
-	cols := nFeatures + 1 // 末列 bias，对齐 XGBoost pred_contribs
+	cols, ok := safemath.CheckedAddInt(nFeatures, 1) // 末列 bias，对齐 XGBoost pred_contribs
+	if !ok {
+		return 0, false
+	}
+	rg, ok := safemath.CheckedMulInt(nRows, nGroups)
+	if !ok {
+		return 0, false
+	}
 	switch output {
 	case predict.OutputContribution, predict.OutputApproxContribution:
-		return nRows * nGroups * cols
+		return safemath.CheckedMulInt(rg, cols)
 	case predict.OutputInteraction:
-		return nRows * nGroups * cols * cols
+		cols2, ok := safemath.CheckedMulInt(cols, cols)
+		if !ok {
+			return 0, false
+		}
+		return safemath.CheckedMulInt(rg, cols2)
 	default:
-		return 0
+		return 0, true
 	}
 }
 
-func (e *Ensemble) predictContrib(req predict.Request, out []float64, nRows, nFeatures, nGroups int) error {
-	f := e.Forest()
-	if f == nil {
+func (e *Ensemble) predictContribWithEngine(eng predict.Engine, req predict.Request, out []float64, nRows, nFeatures, nGroups int) error {
+	fs, ok := eng.(forestSource)
+	if !ok || fs.Forest() == nil {
 		return fmt.Errorf("contributions require tree model (gbtree/dart)")
 	}
+	f := fs.Forest()
 	feats, err := featuresFromRequest(req, nRows, nFeatures)
 	if err != nil {
 		return err
@@ -184,6 +197,8 @@ func packInteractionFromSHAP(
 
 func copyInteractionBlock(dst []float64, mat [][]float64, nFeatures int) {
 	cols := nFeatures + 1
+	// Zero-fill entire block first so reused buffers do not leak stale bias-row/col values.
+	clear(dst[:cols*cols])
 	for fi := 0; fi < nFeatures; fi++ {
 		if fi >= len(mat) {
 			break
@@ -203,6 +218,13 @@ func featuresFromRequest(req predict.Request, nRows, nFeatures int) ([][]float64
 		if m.Cols < nFeatures {
 			return nil, fmt.Errorf("matrix cols %d < model features %d", m.Cols, nFeatures)
 		}
+		needVals, ok := safemath.CheckedMulInt(nRows, m.Cols)
+		if !ok {
+			return nil, fmt.Errorf("matrix dimensions overflow (%d * %d)", nRows, m.Cols)
+		}
+		if len(m.Values) < needVals {
+			return nil, fmt.Errorf("matrix values slice too short (need %d, got %d)", needVals, len(m.Values))
+		}
 		for i := 0; i < nRows; i++ {
 			row := make([]float64, nFeatures)
 			base := i * m.Cols
@@ -210,6 +232,13 @@ func featuresFromRequest(req predict.Request, nRows, nFeatures int) ([][]float64
 			rows[i] = row
 		}
 	case predict.CSRMatrix:
+		csrRows, err := safemath.ValidateCSR(m.Indptr, m.Cols, m.Values)
+		if err != nil {
+			return nil, err
+		}
+		if csrRows != nRows {
+			return nil, fmt.Errorf("csr rows %d != %d", csrRows, nRows)
+		}
 		for i := 0; i < nRows; i++ {
 			row := make([]float64, nFeatures)
 			for j := range row {

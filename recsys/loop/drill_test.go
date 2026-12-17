@@ -230,7 +230,7 @@ func TestAgenticRecsysLoopDrill(t *testing.T) {
 	for _, u := range users {
 		degraded = append(degraded, deckByUser[u][0])
 	}
-	degradedReport := monitor.BuildReport(lg, winStart, winEnd, degraded, cfg.DeckSize, cfg.MaxSameTag, len(ds.Catalog), monTh)
+	degradedReport := monitor.BuildReport(lg, winEnd, now.Add(3*time.Hour), degraded, cfg.DeckSize, cfg.MaxSameTag, len(ds.Catalog), monTh)
 	if degradedReport.Overall != contract.StatusBlock {
 		t.Fatalf("degraded coverage must block: %+v", degradedReport.States)
 	}

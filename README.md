@@ -280,7 +280,7 @@ x := [][]float64{{1.0, 2.0, 3.0}}
 contrib, _ := m.Explain().TreeSHAP(x)        // margin 空间 SHAP
 inter, _ := m.Explain().InteractionSHAP(x)   // 交互值矩阵
 mc, _ := m.Explain().TreeSHAPMulticlass(x)   // 多类：[sample][feature][class]
-base := m.Explain().ExpectedValue()          // 背景基线（全零特征）
+base := m.Explain().ExpectedValue()          // tree_path_dependent 期望基线（对齐 XGBoost pred_contribs bias）
 
 imp := m.Explain().Importance(explain.ImportanceGain, nil)
 text := m.Explain().DumpText(nil)
@@ -329,7 +329,7 @@ _ = m.PredictWithRequest(predict.Request{
 
 ## 评估指标 —— `metrics/`
 
-内置 RMSE / MAE / AUC / LogLoss / MAPE / RMSLE / NDCG@k / MAP，命名与 XGBoost `eval_metric` 对齐：
+内置 RMSE / MAE / AUC / LogLoss / MAPE / RMSLE / NDCG@k / MAP / cox-nloglik，命名与 XGBoost `eval_metric` 对齐：
 
 ```go
 import "github.com/linkerlin/leaves/v2/metrics"
@@ -506,6 +506,9 @@ go run ./cmd/leaves publish --model m.leaves.json --out-dir release/ --quantize 
 | [AGENTS.md](AGENTS.md) | 项目规约 |
 | [docs/testdata-matrix.md](docs/testdata-matrix.md) | 回归矩阵 |
 | [docs/benchmark-baseline.md](docs/benchmark-baseline.md) | Bench 门禁 |
+| [docs/deployment-and-rollback.md](docs/deployment-and-rollback.md) | 可复现构建、部署配置与故障回退方案 |
+| [docs/production-acceptance-report.md](docs/production-acceptance-report.md) | 独立盲审与终版实测验收报告 |
+| [scripts/build.ps1](scripts/build.ps1) / [scripts/build.sh](scripts/build.sh) | 确定性构建脚本与 `SHA256SUMS.txt` 生成 |
 | [examples/](examples/) | autotrain / wasm / http / serving-template / train_from_model / extension / multitarget |
 
 ## 兼容性

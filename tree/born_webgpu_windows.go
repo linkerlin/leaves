@@ -20,7 +20,7 @@ func BornWebGPUAvailable() bool {
 }
 
 func bornOpenWebGPU() (any, error) {
-	if !bornwebgpu.IsAvailable() {
+	if !BornWebGPUAvailable() {
 		return nil, errBornWebGPUUnavailable
 	}
 	return bornwebgpu.New()

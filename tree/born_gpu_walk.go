@@ -81,16 +81,32 @@ func bornForestMarginsDenseGPU(
 	}
 
 	if len(f.IterationIndptr) > 1 {
+		counts := make([]int, g)
 		for iter := 0; iter < nEstAdj; iter++ {
 			if iter+1 >= len(f.IterationIndptr) {
 				break
 			}
 			for ti := f.IterationIndptr[iter]; ti < f.IterationIndptr[iter+1]; ti++ {
 				addTree(ti, 1.0)
+				if f.AverageOutput && ti >= 0 && ti < len(f.Trees) {
+					t := &f.Trees[ti]
+					if t.OutputDim > 1 {
+						for d := 0; d < t.OutputDim && d < g; d++ {
+							counts[d]++
+						}
+					} else {
+						k := forestTreeClassIndex(f, ti)
+						if k >= 0 && k < g {
+							counts[k]++
+						}
+					}
+				}
 			}
 		}
 		if f.AverageOutput {
-			bornScaleMarginsExceptBase(f, margins, 1.0/float64(nEstAdj))
+			for i := range margins {
+				scaleExceptBasePerGroup(f, margins[i], counts)
+			}
 		}
 		return margins, nil
 	}
@@ -167,7 +183,7 @@ func walkTreeBatchF32(b *bornwebgpu.Backend, features *tensor.Tensor[float32, *b
 		mNan := missingNan.Gather(0, active)
 		catN := isCat.Gather(0, active)
 
-		goLeft := bornBatchGoLeftF32(featVal, thr, dLeft, mZero, mNan, catN, batch)
+		goLeft := bornBatchGoLeftF32(featVal, thr, dLeft, mZero, mNan, catN, batch, t.SplitStrictLess)
 
 		leftF32 := leftChild.Gather(0, active)
 		rightF32 := rightChild.Gather(0, active)
@@ -264,6 +280,7 @@ func boolSliceToF32(b *bornwebgpu.Backend, flags []bool, n int) *tensor.Tensor[f
 func bornBatchGoLeftF32(
 	featVal, thr, dLeft, mZero, mNan, isCat *tensor.Tensor[float32, *bornwebgpu.Backend],
 	batch int,
+	strictLess bool,
 ) []bool {
 	fv := featVal.Data()
 	th := thr.Data()
@@ -290,12 +307,19 @@ func bornBatchGoLeftF32(
 			t = float64(th[i])
 		}
 		if i < len(ic) && ic[i] > 0.5 {
+			if math.IsNaN(f) {
+				f = 0
+			}
 			out[i] = f == t
 		} else {
 			if math.IsNaN(f) {
 				f = 0
 			}
-			out[i] = f <= t
+			if strictLess {
+				out[i] = f < t
+			} else {
+				out[i] = f <= t
+			}
 		}
 	}
 	return out

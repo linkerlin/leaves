@@ -6,12 +6,12 @@
 package replay
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
+	"math"
 	"sort"
 	"time"
 
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 	"github.com/linkerlin/leaves/v2/recsys/contract"
 	"github.com/linkerlin/leaves/v2/recsys/ledger"
 )
@@ -28,6 +28,9 @@ type Config struct {
 	NegativePolicy    string        `json:"negative_policy"`
 	// PositiveThreshold：反馈值 >= 该阈值记正样本（label=反馈值）；默认 >0 即正。
 	PositiveThreshold *float64 `json:"positive_threshold,omitempty"`
+	// AsOf 可选观测截止时间（UTC）：不读取晚于 AsOf 的曝光/反馈，且归因窗尚未关闭的
+	// 曝光不作为负样本（防右删失偏差）。
+	AsOf time.Time `json:"as_of,omitempty"`
 }
 
 // DefaultConfig 默认 24h 归因窗 + impressed_no_feed 负样本。
@@ -54,6 +57,7 @@ type Report struct {
 	OrphanFeedback     int      `json:"orphan_feedback"`
 	SuppressedFeedback int      `json:"suppressed_feedback"`
 	DedupedFeedback    int      `json:"deduped_feedback"`
+	RightCensored      int      `json:"right_censored,omitempty"`
 	DiffReasons        []string `json:"diff_reasons"`
 }
 
@@ -66,6 +70,16 @@ func BuildSamples(l *ledger.Ledger, cfg Config) ([]Sample, Report, error) {
 	case NegativeNone, NegativeImpressedNoFeed:
 	default:
 		return nil, Report{}, fmt.Errorf("replay: unknown negative policy %q", cfg.NegativePolicy)
+	}
+	if !cfg.AsOf.IsZero() {
+		if _, off := cfg.AsOf.Zone(); off != 0 {
+			return nil, Report{}, fmt.Errorf("replay: as_of must be UTC")
+		}
+	}
+	if cfg.PositiveThreshold != nil {
+		if math.IsNaN(*cfg.PositiveThreshold) || math.IsInf(*cfg.PositiveThreshold, 0) {
+			return nil, Report{}, fmt.Errorf("replay: positive_threshold must be finite")
+		}
 	}
 	rep := Report{SchemaVersion: contract.SchemaVersion}
 
@@ -86,6 +100,9 @@ func BuildSamples(l *ledger.Ledger, cfg Config) ([]Sample, Report, error) {
 	// 反馈按曝光聚合（确定性排序）。
 	feedByExposure := map[string][]contract.FeedbackEvent{}
 	for _, f := range feedback {
+		if !cfg.AsOf.IsZero() && f.OccurredAt.After(cfg.AsOf) {
+			continue
+		}
 		if f.ExposureID == "" {
 			rep.OrphanFeedback++
 			continue
@@ -95,9 +112,12 @@ func BuildSamples(l *ledger.Ledger, cfg Config) ([]Sample, Report, error) {
 
 	var samples []Sample
 	for _, x := range exposures {
+		if !cfg.AsOf.IsZero() && x.OccurredAt.After(cfg.AsOf) {
+			continue
+		}
 		if x.Status != contract.ExposureShown {
-			if len(feedByExposure[x.ExposureID]) > 0 {
-				rep.SuppressedFeedback++
+			if n := len(feedByExposure[x.ExposureID]); n > 0 {
+				rep.SuppressedFeedback += n
 			}
 			continue
 		}
@@ -107,29 +127,37 @@ func BuildSamples(l *ledger.Ledger, cfg Config) ([]Sample, Report, error) {
 		}
 		subject := subjectOf(d, x.ItemID)
 
-		// 窗内反馈取值最大的一条为正样本；窗外为迟到。
+		// 窗内反馈取值最大的一条为正样本；窗外为迟到（[start, end) 半开区间）。
 		var label float64
 		var positive bool
 		windowEnd := x.OccurredAt.Add(cfg.AttributionWindow)
 		inWindow := 0
 		for _, f := range feedByExposure[x.ExposureID] {
-			if f.OccurredAt.After(windowEnd) {
+			if f.OccurredAt.Before(x.OccurredAt) {
+				rep.OrphanFeedback++
+				continue
+			}
+			if !f.OccurredAt.Before(windowEnd) {
 				rep.LateFeedback++
 				continue
 			}
 			inWindow++
-			if f.Value > label {
+			if inWindow == 1 || f.Value > label {
 				label = f.Value
 			}
 		}
 		if inWindow > 1 {
 			rep.DedupedFeedback += inWindow - 1
 		}
-		if thr := cfg.PositiveThreshold; thr != nil {
-			positive = label >= *thr
-		} else {
-			positive = label > 0
+		if inWindow > 0 {
+			if thr := cfg.PositiveThreshold; thr != nil {
+				positive = label >= *thr
+			} else {
+				positive = label > 0
+			}
 		}
+
+		censored := !cfg.AsOf.IsZero() && cfg.AsOf.Before(windowEnd) && inWindow == 0
 
 		switch {
 		case positive:
@@ -138,6 +166,14 @@ func BuildSamples(l *ledger.Ledger, cfg Config) ([]Sample, Report, error) {
 				SubjectID: subject, ItemID: x.ItemID, Label: label,
 				ExposureID: x.ExposureID, DecisionID: x.DecisionID, ExposureAt: x.OccurredAt,
 			})
+		case inWindow > 0:
+			rep.Negatives++
+			samples = append(samples, Sample{
+				SubjectID: subject, ItemID: x.ItemID, Label: 0,
+				ExposureID: x.ExposureID, DecisionID: x.DecisionID, ExposureAt: x.OccurredAt,
+			})
+		case censored:
+			rep.RightCensored++
 		case cfg.NegativePolicy == NegativeImpressedNoFeed:
 			rep.Negatives++
 			samples = append(samples, Sample{
@@ -181,16 +217,15 @@ func diffReasons(r Report) []string {
 	if r.DedupedFeedback > 0 {
 		out = append(out, fmt.Sprintf("duplicate_feedback_deduped:%d", r.DedupedFeedback))
 	}
+	if r.RightCensored > 0 {
+		out = append(out, fmt.Sprintf("right_censored_excluded:%d", r.RightCensored))
+	}
 	return out
 }
 
-// WriteReport 写 replay_report.json。
+// WriteReport 写 replay_report.json（原子写）。
 func WriteReport(path string, r Report) error {
-	b, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return fmt.Errorf("replay: marshal: %w", err)
-	}
-	if err := os.WriteFile(path, b, 0o644); err != nil {
+	if err := fsatomic.WriteJSONAtomic(path, r, 0o644); err != nil {
 		return fmt.Errorf("replay: write %s: %w", path, err)
 	}
 	return nil

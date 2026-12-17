@@ -35,50 +35,33 @@ func (l *Learner) fitRanking(dm data.Matrix, rankObj objective.RankFunc) error {
 	if err := l.initBooster(dm, labels); err != nil {
 		return err
 	}
-	l.metricHistory = nil
+	if l.resumeFromRound == 0 {
+		l.metricHistory = nil
+	}
 
 	preds := make([]float64, n)
 	grad := make([]float64, n)
 	hess := make([]float64, n)
 	evalPreds := make([]float64, n)
 
-	for round := 0; round < l.cfg.NumRound; round++ {
+	activeRank := rankObj
+	for round := l.resumeFromRound; round < l.cfg.NumRound; round++ {
 		l.onRoundStart(round)
 		l.obj = objective.SetRankBoostRound(l.obj, round)
-		l.predictMarginsInternal(dm, preds, false)
-		if err := objective.GradHessRanking(rankObj, dm, groups, preds, grad, hess); err != nil {
+		if r2, ok := objective.IsRanking(l.obj); ok {
+			activeRank = r2
+		}
+		l.predictTrainRoundMargins(dm, preds)
+		if err := objective.GradHessRanking(activeRank, dm, groups, preds, grad, hess); err != nil {
 			return err
 		}
 		l.booster.Boost(dm, grad, hess)
-		var trainMetric float64
-		var metricOK bool
-		if l.metric != nil {
-			l.predictMarginsInternal(dm, evalPreds, false)
-			metricLabels, metricPreds := metricInputs(l.cfg, labels, evalPreds, 1)
-			if v, err := evaluateTrainMetric(l, metricLabels, metricPreds, dm); err == nil {
-				l.metricHistory = append(l.metricHistory, v)
-				trainMetric = v
-				metricOK = true
-			}
-		}
-		var evalMetric float64
-		var evalMetricOK bool
-		if l.cfg.EvalSet != nil {
-			if score, err := evalMetricOnSet(l, l.cfg.EvalSet); err == nil {
-				evalMetric = score
-				evalMetricOK = true
-			}
-		}
-		if err := l.onRoundEnd(round, trainMetric, metricOK, evalMetric, evalMetricOK); err != nil {
+		stop, err := l.finishRound(dm, labels, round, evalPreds, 1)
+		if err != nil {
 			return err
 		}
-		if l.cfg.EvalSet != nil && l.cfg.EarlyStop != nil && evalMetricOK {
-			if l.cfg.EarlyStop.update(evalMetric, round+1) {
-				break
-			}
-		}
-		if l.cfg.CheckpointEvery > 0 && l.cfg.CheckpointPath != "" && (round+1)%l.cfg.CheckpointEvery == 0 {
-			_ = SaveCheckpointFile(l.cfg.CheckpointPath, round+1, l)
+		if stop {
+			break
 		}
 	}
 	return nil
@@ -86,8 +69,10 @@ func (l *Learner) fitRanking(dm data.Matrix, rankObj objective.RankFunc) error {
 
 // FitRanking 显式排序训练入口（需 GroupedMatrix）。
 func FitRanking(cfg Config, dm data.GroupedMatrix) (*Learner, error) {
-	if !isRankObjective(cfg.Objective) {
+	if cfg.Objective == "" {
 		cfg.Objective = ObjectiveRankNDCG
+	} else if !isRankObjective(cfg.Objective) {
+		return nil, fmt.Errorf("train: FitRanking requires ranking objective, got %q", cfg.Objective)
 	}
 	learner, err := NewLearner(cfg)
 	if err != nil {

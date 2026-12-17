@@ -49,15 +49,16 @@ const (
 
 // 评估指标名（与 metrics.Resolve / XGBoost eval_metric 对齐）。
 const (
-	EvalRMSE     = "rmse"
-	EvalMAE      = "mae"
-	EvalMAPE     = "mape"
-	EvalRMSLE    = "rmsle"
-	EvalAUC      = "auc"
-	EvalLogLoss  = "logloss"
-	EvalError    = "error"
-	EvalMLogLoss = "mlogloss"
-	EvalMError   = "merror"
-	EvalNDCG     = "ndcg"
-	EvalMAP      = "map"
+	EvalRMSE       = "rmse"
+	EvalMAE        = "mae"
+	EvalMAPE       = "mape"
+	EvalRMSLE      = "rmsle"
+	EvalAUC        = "auc"
+	EvalLogLoss    = "logloss"
+	EvalError      = "error"
+	EvalMLogLoss   = "mlogloss"
+	EvalMError     = "merror"
+	EvalNDCG       = "ndcg"
+	EvalMAP        = "map"
+	EvalCoxNLogLik = "cox-nloglik"
 )

@@ -3,6 +3,8 @@
 package treebuilder
 
 import (
+	"fmt"
+	"math"
 	"sync"
 
 	borncpu "github.com/born-ml/born/backend/cpu"
@@ -45,7 +47,7 @@ func scanHistGains(histG, histH []float64, sumG, sumH []float64, lambda float64,
 	}
 
 	if tryWebGPU && n >= bornHistMinBins {
-		if split, gain, ok := scanHistGainsWebGPU(histG, histH, sumG[0], sumH[0], lambda); ok {
+		if split, gain, ok := scanHistGainsWebGPU(histG, histH, sumG[0], sumH[0], lambda, cfg.MinHessian); ok {
 			setAccelWebGPUOK(true)
 			recordGainScanWebGPU()
 			return split, gain
@@ -53,13 +55,13 @@ func scanHistGains(histG, histH []float64, sumG, sumH []float64, lambda float64,
 	}
 	if tryBorn && n >= bornHistMinBins && BornHistAvailable() {
 		initBornCPU()
-		if split, gain, err := scanHistGainsBorn(bornCPU, histG, histH, sumG[0], sumH[0], lambda); err == nil {
+		if split, gain, err := scanHistGainsBorn(bornCPU, histG, histH, sumG[0], sumH[0], lambda, cfg.MinHessian); err == nil {
 			recordGainScanBornCPU()
 			return split, gain
 		}
 	}
 	recordGainScanPureCPU()
-	return scanHistGainsCPU(histG, histH, sumG, sumH, lambda)
+	return scanHistGainsCPUMinH(histG, histH, sumG, sumH, lambda, cfg.MinHessian)
 }
 
 func tryBornGainScan(cfg Config) bool {
@@ -77,9 +79,13 @@ func tryBornGainScan(cfg Config) bool {
 }
 
 // scanHistGainsBorn Born CPU 向量化增益扫描（与纯 CPU 算法等价）。
-func scanHistGainsBorn(b *borncpu.Backend, histG, histH []float64, sumG, sumH, lambda float64) (int, float64, error) {
+func scanHistGainsBorn(b *borncpu.Backend, histG, histH []float64, sumG, sumH, lambda, minHessian float64) (int, float64, error) {
 	n := len(histG)
 	if n < 2 {
+		return -1, 0, nil
+	}
+	totalDenom := sumH + lambda
+	if totalDenom <= 0 || math.IsNaN(totalDenom) || math.IsInf(totalDenom, 0) {
 		return -1, 0, nil
 	}
 	prefix := n - 1
@@ -91,8 +97,14 @@ func scanHistGainsBorn(b *borncpu.Backend, histG, histH []float64, sumG, sumH, l
 	if err != nil {
 		return -1, 0, err
 	}
-	gLeft := cumsum1D(b, gPrefix.Data())
-	hLeft := cumsum1D(b, hPrefix.Data())
+	gLeft, err := cumsum1D(b, gPrefix.Data())
+	if err != nil {
+		return -1, 0, err
+	}
+	hLeft, err := cumsum1D(b, hPrefix.Data())
+	if err != nil {
+		return -1, 0, err
+	}
 	sumGT := tensor.Full[float64](tensor.Shape{prefix}, sumG, b)
 	sumHT := tensor.Full[float64](tensor.Shape{prefix}, sumH, b)
 	lambdaT := tensor.Full[float64](tensor.Shape{prefix}, lambda, b)
@@ -102,12 +114,12 @@ func scanHistGainsBorn(b *borncpu.Backend, histG, histH []float64, sumG, sumH, l
 	hRightL := hRight.Add(lambdaT)
 	leftTerm := gLeft.Mul(gLeft).Div(hLeftL)
 	rightTerm := gRight.Mul(gRight).Div(hRightL)
-	totalTerm := tensor.Full[float64](tensor.Shape{prefix}, (sumG*sumG)/(sumH+lambda), b)
+	totalTerm := tensor.Full[float64](tensor.Shape{prefix}, (sumG*sumG)/totalDenom, b)
 	gains := leftTerm.Add(rightTerm).Sub(totalTerm).MulScalar(0.5)
-	return bestSplitFromGainData(gains.Data(), hLeft.Data(), hRight.Data())
+	return bestSplitFromGainData(gains.Data(), hLeft.Data(), hRight.Data(), lambda, minHessian)
 }
 
-func cumsum1D(b *borncpu.Backend, data []float64) *tensor.Tensor[float64, *borncpu.Backend] {
+func cumsum1D(b *borncpu.Backend, data []float64) (*tensor.Tensor[float64, *borncpu.Backend], error) {
 	out := make([]float64, len(data))
 	var acc float64
 	for i, v := range data {
@@ -116,12 +128,12 @@ func cumsum1D(b *borncpu.Backend, data []float64) *tensor.Tensor[float64, *bornc
 	}
 	res, err := tensor.FromSlice(out, tensor.Shape{len(out)}, b)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("treebuilder: cumsum1D tensor: %w", err)
 	}
-	return res
+	return res, nil
 }
 
-func bestSplitFromGainData(gainData, hLeft, hRight []float64) (int, float64, error) {
+func bestSplitFromGainData(gainData, hLeft, hRight []float64, lambda, minHessian float64) (int, float64, error) {
 	prefix := len(gainData)
 	bestSplit := -1
 	bestGain := 0.0
@@ -129,7 +141,16 @@ func bestSplitFromGainData(gainData, hLeft, hRight []float64) (int, float64, err
 		if hLeft[s] <= 0 || hRight[s] <= 0 {
 			continue
 		}
+		if minHessian > 0 && (hLeft[s] < minHessian || hRight[s] < minHessian) {
+			continue
+		}
+		if hLeft[s]+lambda <= 0 || hRight[s]+lambda <= 0 {
+			continue
+		}
 		g := gainData[s]
+		if !isFiniteGain(g) {
+			continue
+		}
 		if g > bestGain {
 			bestGain = g
 			bestSplit = s

@@ -3,10 +3,36 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+
+	"github.com/linkerlin/leaves/v2/internal/dataset"
 )
+
+var errHelp = errors.New("help requested")
+
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	if errorFormat == "json" {
+		fs.SetOutput(io.Discard)
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if errorFormat == "json" && fs.Usage != nil {
+				fs.SetOutput(os.Stderr)
+				fs.Usage()
+			}
+			return errHelp
+		}
+		return errUsage(err.Error())
+	}
+	if fs.NArg() > 0 {
+		return errUsage(fmt.Sprintf("存在未识别的位置参数: %v（所有参数须为 --flag）", fs.Args()))
+	}
+	return nil
+}
 
 // errorFormat 全局错误输出格式：text（默认）| json（Agent 友好）。
 // 由 main 解析 --error-format 或环境变量 LEAVES_ERROR_FORMAT 设置。
@@ -41,6 +67,27 @@ func errAgentWrap(code, message, hint string, retryable bool, cause error) error
 	return &agentError{Code: code, Message: message, Hint: hint, Retryable: retryable, cause: cause}
 }
 
+func wrapLoadError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ae *agentError
+	if errors.As(err, &ae) {
+		return err
+	}
+	var le *dataset.LoadError
+	if errors.As(err, &le) {
+		return &agentError{
+			Code:      le.Code,
+			Message:   le.Message,
+			Hint:      le.Hint,
+			Retryable: false,
+			cause:     err,
+		}
+	}
+	return err
+}
+
 // classifyError 将任意 error 归一为 agentError（尽量可操作）。
 func classifyError(err error) *agentError {
 	if err == nil {
@@ -49,6 +96,16 @@ func classifyError(err error) *agentError {
 	var ae *agentError
 	if errors.As(err, &ae) {
 		return ae
+	}
+	var le *dataset.LoadError
+	if errors.As(err, &le) {
+		return &agentError{
+			Code:      le.Code,
+			Message:   le.Message,
+			Hint:      le.Hint,
+			Retryable: false,
+			cause:     err,
+		}
 	}
 	var ue usageError
 	if errors.As(err, &ue) {

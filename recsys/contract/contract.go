@@ -10,6 +10,7 @@ package contract
 import (
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -177,8 +178,8 @@ func checkUTC(field string, t time.Time) error {
 	if t.IsZero() {
 		return fmt.Errorf("contract: %s time is zero", field)
 	}
-	if t.Location() != time.UTC {
-		return fmt.Errorf("contract: %s time must be UTC (got %s)", field, t.Location())
+	if _, offset := t.Zone(); offset != 0 {
+		return fmt.Errorf("contract: %s time must be UTC (got %s offset=%ds)", field, t.Location(), offset)
 	}
 	return nil
 }
@@ -205,13 +206,22 @@ func ValidateSnapshot(s *DatasetSnapshot) error {
 	if err := checkUTC("created_at", s.CreatedAt); err != nil {
 		return err
 	}
-	if s.Purpose == "" {
+	switch s.Purpose {
+	case "train", "eval", "release":
+	case "":
 		return fmt.Errorf("contract: purpose is empty")
+	default:
+		return fmt.Errorf("contract: snapshot purpose must be train|eval|release (got %q)", s.Purpose)
 	}
+	seenFiles := make(map[string]bool, len(s.InputFiles))
 	for i, f := range s.InputFiles {
 		if f.Path == "" {
 			return fmt.Errorf("contract: input_files[%d].path is empty", i)
 		}
+		if seenFiles[f.Path] {
+			return fmt.Errorf("contract: duplicate input_files path %q", f.Path)
+		}
+		seenFiles[f.Path] = true
 		if !validHash(f.SHA256) {
 			return fmt.Errorf("contract: input_files[%d].sha256 invalid: %q", i, f.SHA256)
 		}
@@ -240,6 +250,9 @@ func ValidateInteractions(events []InteractionEvent) error {
 			return fmt.Errorf("contract: duplicate event_id %s", e.EventID)
 		}
 		seen[e.EventID] = true
+		if err := checkAnonID("event_id", e.EventID); err != nil {
+			return fmt.Errorf("%s (event %s)", err, e.EventID)
+		}
 		if err := checkUTC("occurred_at", e.OccurredAt); err != nil {
 			return fmt.Errorf("%s (event %s)", err, e.EventID)
 		}
@@ -248,6 +261,9 @@ func ValidateInteractions(events []InteractionEvent) error {
 		}
 		if err := checkAnonID("item_id", e.ItemID); err != nil {
 			return fmt.Errorf("%s (event %s)", err, e.EventID)
+		}
+		if math.IsNaN(e.Value) || math.IsInf(e.Value, 0) {
+			return fmt.Errorf("contract: events[%d].value is non-finite (event %s)", i, e.EventID)
 		}
 		if e.EventType == "" {
 			return fmt.Errorf("contract: events[%d].event_type is empty", i)
@@ -265,6 +281,12 @@ func ValidateInteractions(events []InteractionEvent) error {
 func ValidateDecision(d *DecisionEvent) error {
 	if d.DecisionID == "" || d.RequestID == "" {
 		return fmt.Errorf("contract: decision_id/request_id is empty")
+	}
+	if err := checkAnonID("decision_id", d.DecisionID); err != nil {
+		return err
+	}
+	if err := checkAnonID("request_id", d.RequestID); err != nil {
+		return err
 	}
 	if err := checkUTC("occurred_at", d.OccurredAt); err != nil {
 		return err
@@ -309,6 +331,15 @@ func ValidateExposure(e *ExposureEvent, d *DecisionEvent) error {
 	if e.ExposureID == "" || e.DecisionID == "" || e.ItemID == "" {
 		return fmt.Errorf("contract: exposure_id/decision_id/item_id is empty")
 	}
+	if err := checkAnonID("exposure_id", e.ExposureID); err != nil {
+		return err
+	}
+	if err := checkAnonID("decision_id", e.DecisionID); err != nil {
+		return err
+	}
+	if err := checkAnonID("item_id", e.ItemID); err != nil {
+		return err
+	}
 	if e.Position < 1 {
 		return fmt.Errorf("contract: exposure %s position %d < 1", e.ExposureID, e.Position)
 	}
@@ -341,8 +372,8 @@ func ValidateExposure(e *ExposureEvent, d *DecisionEvent) error {
 // ValidateFeedback 校验反馈事件并回链曝光：时间不得早于曝光、类型须为反馈子集。
 // exposure 可为 nil 仅当反馈只挂 DecisionID（该类反馈不构成 supervised 正样本）。
 func ValidateFeedback(f *FeedbackEvent, exposure *ExposureEvent) error {
-	if f.EventID == "" {
-		return fmt.Errorf("contract: feedback event_id is empty")
+	if err := checkAnonID("event_id", f.EventID); err != nil {
+		return fmt.Errorf("contract: feedback %s", err)
 	}
 	if err := checkUTC("occurred_at", f.OccurredAt); err != nil {
 		return err
@@ -350,10 +381,16 @@ func ValidateFeedback(f *FeedbackEvent, exposure *ExposureEvent) error {
 	if !FeedbackTypes[f.EventType] {
 		return fmt.Errorf("contract: feedback %s type %q not in feedback subset", f.EventID, f.EventType)
 	}
+	if math.IsNaN(f.Value) || math.IsInf(f.Value, 0) {
+		return fmt.Errorf("contract: feedback %s value is non-finite", f.EventID)
+	}
 	if f.ExposureID == "" && f.DecisionID == "" {
 		return fmt.Errorf("contract: feedback %s has no exposure/decision reference", f.EventID)
 	}
 	if f.ExposureID != "" {
+		if err := checkAnonID("exposure_id", f.ExposureID); err != nil {
+			return fmt.Errorf("%s (feedback %s)", err, f.EventID)
+		}
 		if exposure == nil {
 			return fmt.Errorf("contract: feedback %s references unknown exposure %s", f.EventID, f.ExposureID)
 		}
@@ -364,6 +401,11 @@ func ValidateFeedback(f *FeedbackEvent, exposure *ExposureEvent) error {
 			return fmt.Errorf("contract: feedback %s occurred before exposure (reverse time)", f.EventID)
 		}
 	}
+	if f.DecisionID != "" {
+		if err := checkAnonID("decision_id", f.DecisionID); err != nil {
+			return fmt.Errorf("%s (feedback %s)", err, f.EventID)
+		}
+	}
 	return nil
 }
 
@@ -371,6 +413,25 @@ func ValidateFeedback(f *FeedbackEvent, exposure *ExposureEvent) error {
 func ValidateEvidence(ev *ReleaseEvidence) error {
 	if ev.ReleaseID == "" || ev.RunID == "" || ev.SnapshotID == "" || ev.PolicyVersion == "" {
 		return fmt.Errorf("contract: release_id/run_id/snapshot_id/policy_version is empty")
+	}
+	if err := checkAnonID("release_id", ev.ReleaseID); err != nil {
+		return err
+	}
+	if err := checkAnonID("run_id", ev.RunID); err != nil {
+		return err
+	}
+	if err := checkAnonID("snapshot_id", ev.SnapshotID); err != nil {
+		return err
+	}
+	if ev.ApprovedBy != "" {
+		if err := checkAnonID("approved_by", ev.ApprovedBy); err != nil {
+			return err
+		}
+	}
+	if ev.RollbackTarget != "" {
+		if err := checkAnonID("rollback_target", ev.RollbackTarget); err != nil {
+			return err
+		}
 	}
 	if !validHash(ev.ModelSHA256) {
 		return fmt.Errorf("contract: model_sha256 invalid")
@@ -380,6 +441,16 @@ func ValidateEvidence(ev *ReleaseEvidence) error {
 	}
 	if err := checkUTC("created_at", ev.CreatedAt); err != nil {
 		return err
+	}
+	for k, v := range ev.OfflineMetrics {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("contract: offline_metrics[%q] is non-finite", k)
+		}
+	}
+	for k, v := range ev.OnlineMetrics {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("contract: online_metrics[%q] is non-finite", k)
+		}
 	}
 	for i, g := range ev.Gates {
 		switch g.Status {

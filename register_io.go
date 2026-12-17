@@ -1,11 +1,10 @@
 package leaves
 
 import (
-	"strings"
+	"fmt"
 
 	"github.com/linkerlin/leaves/v2/io"
 	"github.com/linkerlin/leaves/v2/model"
-	"github.com/linkerlin/leaves/v2/tree"
 )
 
 func init() {
@@ -24,37 +23,11 @@ func legacyLoadFromFile(filename string, opts *io.LoadOptions) (interface{}, err
 		}
 		return nil, err
 	}
-
-	switch format {
-	case io.FormatLightGBM:
-		return io.ParseLightGBMTextFile(filename)
-	case io.FormatLightGBMJSON:
-		return io.ParseLightGBMJSONFile(filename)
-	case io.FormatXGBoost:
-		return io.ParseXGBoostBinaryFile(filename)
-	case io.FormatXGBoostJSON:
-		return io.ParseXGBoostJSONFile(filename)
-	case io.FormatXGBoostUBJSON:
-		return io.ParseXGBoostUBJSONFile(filename)
-	case io.FormatLeavesJSON:
-		return io.LoadLeavesJSONFile(filename)
-	case io.FormatSklearn:
-		return io.ParseSklearnPickleFile(filename)
-	default:
-		if strings.HasSuffix(strings.ToLower(filename), ".json") {
-			return io.ParseLightGBMJSONFile(filename)
-		}
-		return nil, io.ErrFormatNotImplemented("unknown format")
-	}
+	_ = opts
+	return nil, io.ErrFormatNotImplemented(fmt.Sprintf("no legacy fallback for format %d", format))
 }
 
 func legacyBuildModelEnsemble(legacy interface{}, opts *io.LoadOptions) (*model.Ensemble, error) {
-	if result, ok := legacy.(*io.XGBoostLoadResult); ok {
-		return buildFromXGBJSONResult(result, opts)
-	}
-	if lr, ok := legacy.(*io.LeavesLoadResult); ok {
-		return buildFromLeavesResult(lr, opts)
-	}
 	e, ok := legacy.(*Ensemble)
 	if !ok {
 		return nil, io.ErrFormatNotImplemented("unexpected legacy model type")
@@ -65,30 +38,4 @@ func legacyBuildModelEnsemble(legacy interface{}, opts *io.LoadOptions) (*model.
 		engineOpts.Workload = opts.Workload
 	}
 	return NewModelEnsemble(e, engineOpts)
-}
-
-func buildFromXGBJSONResult(result *io.XGBoostLoadResult, opts *io.LoadOptions) (*model.Ensemble, error) {
-	loadTransform := io.ResolveLoadTransformation(opts, result.Objective)
-	backend := tree.BackendNative
-	hint := tree.DefaultWorkloadHint()
-	if opts != nil {
-		backend = opts.Backend
-		hint = opts.Workload
-	}
-	outType, transform := io.ObjectiveToTransform(result.Objective, loadTransform)
-	result.IR.NOutputGroups = io.NOutputGroupsForTransform(result.IR.NRawOutputGroups, outType)
-	return model.NewEnsembleFromIRWithHint(result.IR, transform, outType, backend, hint)
-}
-
-func buildFromLeavesResult(result *io.LeavesLoadResult, opts *io.LoadOptions) (*model.Ensemble, error) {
-	loadTransform := io.ResolveLoadTransformation(opts, result.Objective)
-	backend := tree.BackendNative
-	hint := tree.DefaultWorkloadHint()
-	if opts != nil {
-		backend = opts.Backend
-		hint = opts.Workload
-	}
-	outType, transform := io.ObjectiveToTransform(result.Objective, loadTransform)
-	result.IR.NOutputGroups = io.NOutputGroupsForTransform(result.IR.NRawOutputGroups, outType)
-	return model.NewEnsembleFromIRWithHint(result.IR, transform, outType, backend, hint)
 }

@@ -69,8 +69,10 @@ func ParseLightGBMJSON(r io.Reader) (*LightGBMLoadResult, error) {
 	if data.Name != "tree" {
 		return nil, fmt.Errorf("expected 'name' field = 'tree' (got: '%s')", data.Name)
 	}
-	if data.Version != "v2" {
-		return nil, fmt.Errorf("expected 'version' field = 'v2' (got: '%s')", data.Version)
+	switch data.Version {
+	case "v2", "v3", "v4":
+	default:
+		return nil, fmt.Errorf("expected 'version' field in {v2,v3,v4} (got: '%s')", data.Version)
 	}
 	if data.NumClasses != data.NumTreesPerIteration {
 		return nil, fmt.Errorf(
@@ -101,17 +103,26 @@ func ParseLightGBMJSON(r io.Reader) (*LightGBMLoadResult, error) {
 		trees = append(trees, *pt.toIR())
 	}
 	nFeat := 0
-	if data.MaxFeatureIdx > 0 {
+	if data.MaxFeatureIdx >= 0 {
 		nFeat = data.MaxFeatureIdx + 1
 	}
 	obj := ""
 	if !data.AverageOutput {
 		obj = lgbObjectiveName(data.Objective)
 	}
-	return lgbResult(name, nFeat, data.NumClasses, trees, data.AverageOutput, obj), nil
+	res := lgbResult(name, nFeat, data.NumClasses, trees, data.AverageOutput, obj)
+	if err := tree.ValidateForestIR(res.IR.Forest); err != nil {
+		return nil, fmt.Errorf("lgb json: invalid forest: %w", err)
+	}
+	return res, nil
 }
 
-func lgbUnmarshalNode(raw []byte) (interface{}, error) {
+const maxLGBJSONTreeDepth = 256
+
+func lgbUnmarshalNode(raw []byte, depth int) (interface{}, error) {
+	if depth > maxLGBJSONTreeDepth {
+		return nil, fmt.Errorf("lgb json tree depth exceeds limit %d", maxLGBJSONTreeDepth)
+	}
 	node := &lgbNodeJSON{}
 	if err := json.Unmarshal(raw, node); err != nil {
 		return nil, err
@@ -128,11 +139,11 @@ func lgbUnmarshalNode(raw []byte) (interface{}, error) {
 		return value, nil
 	}
 	var err error
-	node.LeftChild, err = lgbUnmarshalNode(node.LeftChildRaw)
+	node.LeftChild, err = lgbUnmarshalNode(node.LeftChildRaw, depth+1)
 	if err != nil {
 		return nil, err
 	}
-	node.RightChild, err = lgbUnmarshalNode(node.RightChildRaw)
+	node.RightChild, err = lgbUnmarshalNode(node.RightChildRaw, depth+1)
 	if err != nil {
 		return nil, err
 	}
@@ -152,9 +163,16 @@ func lgbUnmarshalTree(raw []byte) (lgbParsedTree, error) {
 	if treeJSON.NumLeaves < 1 {
 		return t, fmt.Errorf("num_leaves < 1")
 	}
+	if treeJSON.NumLeaves > 2_000_000 {
+		return t, fmt.Errorf("num_leaves %d exceeds limit", treeJSON.NumLeaves)
+	}
 	numNodes := treeJSON.NumLeaves - 1
+	capNodes := numNodes
+	if capNodes > 4096 {
+		capNodes = 4096
+	}
 	var err error
-	treeJSON.Root, err = lgbUnmarshalNode(treeJSON.RootRaw)
+	treeJSON.Root, err = lgbUnmarshalNode(treeJSON.RootRaw, 0)
 	if err != nil {
 		return t, err
 	}
@@ -224,11 +242,17 @@ func lgbUnmarshalTree(raw []byte) (lgbParsedTree, error) {
 				}
 				thresholdValues[i] = value
 			}
-			bitset := util.ConstructBitset(thresholdValues)
+			bitset, berr := util.ConstructBitsetChecked(thresholdValues)
+			if berr != nil {
+				return node, berr
+			}
 			if len(bitset) == 1 {
 				catIdx = bitset[0]
 				catType = lgbFlagCatSmall
 			} else {
+				if len(t.catBoundaries) == 0 {
+					t.catBoundaries = []uint32{0}
+				}
 				catIdx = uint32(len(t.catBoundaries) - 1)
 				t.catThresholds = append(t.catThresholds, bitset...)
 				t.catBoundaries = append(t.catBoundaries, uint32(len(t.catThresholds)))
@@ -261,16 +285,17 @@ func lgbUnmarshalTree(raw []byte) (lgbParsedTree, error) {
 	}
 
 	type stackData struct {
-		parentPtr *uint32
+		parentIdx int
+		isLeft    bool
 		nodeJSON  *lgbNodeJSON
 	}
-	stack := make([]stackData, 0, numNodes)
+	stack := make([]stackData, 0, capNodes)
 	root, ok := treeJSON.Root.(*lgbNodeJSON)
 	if !ok {
 		return t, fmt.Errorf("unexpected type of Root: %T", treeJSON.Root)
 	}
-	stack = append(stack, stackData{nil, root})
-	t.nodes = make([]tree.LgNodeData, 0, numNodes)
+	stack = append(stack, stackData{-1, false, root})
+	t.nodes = make([]tree.LgNodeData, 0, capNodes)
 	for len(stack) > 0 {
 		sd := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -278,13 +303,18 @@ func lgbUnmarshalTree(raw []byte) (lgbParsedTree, error) {
 		if err != nil {
 			return t, err
 		}
-		if sd.parentPtr != nil {
-			*sd.parentPtr = uint32(len(t.nodes))
+		curIdx := len(t.nodes)
+		if sd.parentIdx >= 0 {
+			if sd.isLeft {
+				t.nodes[sd.parentIdx].Left = uint32(curIdx)
+			} else {
+				t.nodes[sd.parentIdx].Right = uint32(curIdx)
+			}
 		}
 		t.nodes = append(t.nodes, node)
 		if node.Flags&lgbFlagLeftLeaf == 0 {
 			if left, ok := sd.nodeJSON.LeftChild.(*lgbNodeJSON); ok {
-				stack = append(stack, stackData{&t.nodes[len(t.nodes)-1].Left, left})
+				stack = append(stack, stackData{curIdx, true, left})
 			} else if _, ok := sd.nodeJSON.LeftChild.(float64); ok {
 			} else {
 				return t, fmt.Errorf("unexpected left child type %T", sd.nodeJSON.LeftChild)
@@ -292,7 +322,7 @@ func lgbUnmarshalTree(raw []byte) (lgbParsedTree, error) {
 		}
 		if node.Flags&lgbFlagRightLeaf == 0 {
 			if right, ok := sd.nodeJSON.RightChild.(*lgbNodeJSON); ok {
-				stack = append(stack, stackData{&t.nodes[len(t.nodes)-1].Right, right})
+				stack = append(stack, stackData{curIdx, false, right})
 			} else if _, ok := sd.nodeJSON.RightChild.(float64); ok {
 			} else {
 				return t, fmt.Errorf("unexpected right child type %T", sd.nodeJSON.RightChild)

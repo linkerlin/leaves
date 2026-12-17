@@ -52,12 +52,19 @@ func forEachRankPair(
 
 	switch method {
 	case RankPairFull:
+		posOfDoc := make([]int, n)
+		for r, doc := range rankIdx {
+			posOfDoc[doc] = r
+		}
 		for i := 0; i < n; i++ {
 			for j := 0; j < n; j++ {
 				if labels[i] <= labels[j] {
 					continue
 				}
-				hi, lo := docToRankPos(rankIdx, i, j)
+				hi, lo := posOfDoc[i], posOfDoc[j]
+				if hi > lo {
+					hi, lo = lo, hi
+				}
 				fn(hi, lo)
 			}
 		}
@@ -77,25 +84,6 @@ func forEachRankPair(
 	}
 }
 
-func docToRankPos(rankIdx []int, docHi, docLo int) (rankHi, rankLo int) {
-	rankHi, rankLo = -1, -1
-	for r, doc := range rankIdx {
-		if doc == docHi {
-			rankHi = r
-		}
-		if doc == docLo {
-			rankLo = r
-		}
-	}
-	if rankHi < 0 || rankLo < 0 {
-		return 0, 0
-	}
-	if rankHi > rankLo {
-		rankHi, rankLo = rankLo, rankHi
-	}
-	return rankHi, rankLo
-}
-
 func sortedByPredIndices(preds []float64) []int {
 	n := len(preds)
 	idx := make([]int, n)
@@ -103,10 +91,15 @@ func sortedByPredIndices(preds []float64) []int {
 		idx[i] = i
 	}
 	sort.Slice(idx, func(a, b int) bool {
-		if preds[idx[a]] == preds[idx[b]] {
+		pa, pb := preds[idx[a]], preds[idx[b]]
+		na, nb := math.IsNaN(pa), math.IsNaN(pb)
+		if na != nb {
+			return !na // NaN 固定排到末尾
+		}
+		if pa == pb || (na && nb) {
 			return idx[a] < idx[b]
 		}
-		return preds[idx[a]] > preds[idx[b]]
+		return pa > pb
 	})
 	return idx
 }
@@ -116,16 +109,21 @@ type minstdRand struct {
 	state uint32
 }
 
+const minstdMod = 2147483647
+
 func newMinstdRand(seed int) *minstdRand {
-	// 对标 MSVC std::minstd_rand：seed==0 时使用 default_seed=1。
-	if seed == 0 {
-		seed = 1
+	s := int64(seed) % minstdMod
+	if s < 0 {
+		s += minstdMod
 	}
-	return &minstdRand{state: uint32(seed)}
+	if s == 0 {
+		s = 1
+	}
+	return &minstdRand{state: uint32(s)}
 }
 
 func (r *minstdRand) next() uint32 {
-	r.state = r.state * 48271 % 2147483647
+	r.state = uint32((uint64(r.state) * 48271) % minstdMod)
 	return r.state
 }
 
@@ -137,13 +135,26 @@ func (r *minstdRand) intn(n int) int {
 }
 
 func (r *minstdRand) discard(k int) {
-	for i := 0; i < k; i++ {
-		r.next()
+	if k <= 0 {
+		return
 	}
+	// O(log k) 快速幂推进 LCG 状态，避免 O(G^2) 线性循环。
+	var mul uint64 = 1
+	var base uint64 = 48271
+	exp := uint64(k)
+	for exp > 0 {
+		if exp&1 == 1 {
+			mul = (mul * base) % minstdMod
+		}
+		base = (base * base) % minstdMod
+		exp >>= 1
+	}
+	r.state = uint32((uint64(r.state) * mul) % minstdMod)
 }
 
 func meanPairRNG(seed int64, groupIdx, boostRound int) *minstdRand {
-	r := newMinstdRand(boostRound)
+	s := int(seed) + boostRound
+	r := newMinstdRand(s)
 	r.discard(groupIdx)
 	return r
 }
@@ -160,10 +171,10 @@ func meanPairBuckets(rankIdx []int, labels []float64, numSample int, rng *minstd
 		ySorted[i] = i
 	}
 	sort.Slice(ySorted, func(a, b int) bool {
-		la := labels[rankIdx[a]]
-		lb := labels[rankIdx[b]]
+		la := labels[rankIdx[ySorted[a]]]
+		lb := labels[rankIdx[ySorted[b]]]
 		if la == lb {
-			return a < b
+			return ySorted[a] < ySorted[b]
 		}
 		return la > lb
 	})
@@ -183,7 +194,7 @@ func meanPairBuckets(rankIdx []int, labels []float64, numSample int, rng *minstd
 			for pairIdx := i; pairIdx < j; pairIdx++ {
 				ridx := rng.intn(nLeft + nRight)
 				if ridx >= nLeft {
-					ridx = ridx - i + j
+					ridx = ridx - nLeft + j
 				}
 				fn(ySorted[pairIdx], ySorted[ridx])
 			}

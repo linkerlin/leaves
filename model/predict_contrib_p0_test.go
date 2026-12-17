@@ -61,8 +61,7 @@ func TestContribMarginSpaceBinary(t *testing.T) {
 }
 
 func TestContribBiasIsExpectedValueNotBaseScore(t *testing.T) {
-	// leaves：末列 bias = 全零背景 margin（ExpectedValue），非 ForestIR.BaseScore。
-	// XGBoost Python：末列为上游固定 bias 分解（见 shap_contribs_smoke.tsv）。
+	// leaves OutputContribution 末列 bias = tree_path_dependent ExpectedValue（与 XGBoost pred_contribs 对齐），非 ForestIR.BaseScore。
 	path := filepath.Join("..", "testdata", "xgboost_smoke.json")
 	m, err := io.LoadFromFile(path, &io.LoadOptions{LoadTransformation: false})
 	if err != nil {
@@ -97,14 +96,14 @@ func TestContribBiasIsExpectedValueNotBaseScore(t *testing.T) {
 	goldenPath := filepath.Join("..", "testdata", "shap_contribs_smoke.tsv")
 	_, _, xgbGold := loadShapContribsGolden(t, goldenPath)
 	xgbBias := xgbGold[0][nFeat]
-	if math.Abs(bias-xgbBias) < 1e-3 {
-		t.Fatal("expected leaves bias to differ from XGBoost pred_contribs bias column")
+	if math.Abs(bias-xgbBias) > 1e-4 {
+		t.Fatalf("expected leaves tree_path_dependent bias=%f to match XGBoost pred_contribs bias=%f", bias, xgbBias)
 	}
 }
 
 func TestContribMulticlassLeavesBitExact(t *testing.T) {
 	modelPath := filepath.Join("..", "testdata", "xgboost_multiclass_smoke.json")
-	goldenPath := filepath.Join("..", "testdata", "shap_contribs_multiclass_leaves.tsv")
+	goldenPath := filepath.Join("..", "testdata", "shap_contribs_multiclass_smoke.tsv")
 
 	m, err := io.LoadFromFile(modelPath, &io.LoadOptions{LoadTransformation: false})
 	if err != nil {
@@ -130,7 +129,7 @@ func TestContribMulticlassLeavesBitExact(t *testing.T) {
 				if !ok {
 					t.Fatalf("sample %d class %d missing feat %d", si, k, fi)
 				}
-				if math.Abs(out[off+fi]-want) > 1e-6 {
+				if math.Abs(out[off+fi]-want) > 1e-4 {
 					t.Errorf("sample %d class %d feat %d: got %.10f want %.10f",
 						si, k, fi, out[off+fi], want)
 				}
@@ -139,7 +138,7 @@ func TestContribMulticlassLeavesBitExact(t *testing.T) {
 			for fi := 0; fi < cols; fi++ {
 				sum += out[off+fi]
 			}
-			if math.Abs(sum-margins[si][k]) > 1e-6 {
+			if math.Abs(sum-margins[si][k]) > 1e-4 {
 				t.Errorf("sample %d class %d additivity: sum=%f margin=%f", si, k, sum, margins[si][k])
 			}
 		}

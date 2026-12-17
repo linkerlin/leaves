@@ -2,13 +2,19 @@ package data
 
 import (
 	"bufio"
+	"encoding/csv"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 )
 
-const sniffMaxBytes = 64 * 1024
+const (
+	sniffMaxBytes   = 64 * 1024
+	sniffMaxLineCap = 4 * 1024 * 1024
+)
 
 // FileFormat 训练数据文件格式。
 type FileFormat int
@@ -118,10 +124,27 @@ func sniffDelimiter(line string, ext string) rune {
 }
 
 func splitFields(line string, delim rune) []string {
+	if delim != '\t' && strings.ContainsRune(line, '"') {
+		r := csv.NewReader(strings.NewReader(line))
+		r.Comma = delim
+		r.FieldsPerRecord = -1
+		r.LazyQuotes = true
+		if rec, err := r.Read(); err == nil {
+			return rec
+		}
+	}
 	if delim == '\t' {
 		return strings.Split(line, "\t")
 	}
 	return strings.Split(line, ",")
+}
+
+func parseFiniteFloat(s string) (float64, bool) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
 }
 
 func lineAllNumeric(fields []string) bool {
@@ -129,11 +152,10 @@ func lineAllNumeric(fields []string) bool {
 		return false
 	}
 	for _, f := range fields {
-		f = strings.TrimSpace(f)
-		if f == "" {
+		if strings.TrimSpace(f) == "" {
 			return false
 		}
-		if _, err := strconv.ParseFloat(f, 64); err != nil {
+		if _, ok := parseFiniteFloat(f); !ok {
 			return false
 		}
 	}
@@ -160,21 +182,27 @@ func lastColLooksLikeLabel(lines []string, delim rune) bool {
 		return false
 	}
 	lastIdx := len(f0) - 1
+	featHasFrac := false
 	for _, line := range lines {
 		fs := splitFields(line, delim)
 		if len(fs) != len(f0) {
 			return false
 		}
-		if _, err := strconv.ParseFloat(strings.TrimSpace(fs[lastIdx]), 64); err != nil {
+		lv, ok := parseFiniteFloat(fs[lastIdx])
+		if !ok || math.Trunc(lv) != lv {
 			return false
 		}
 		for j := 0; j < lastIdx; j++ {
-			if _, err := strconv.ParseFloat(strings.TrimSpace(fs[j]), 64); err != nil {
+			fv, ok := parseFiniteFloat(fs[j])
+			if !ok {
 				return false
+			}
+			if math.Trunc(fv) != fv {
+				featHasFrac = true
 			}
 		}
 	}
-	return true
+	return len(f0) >= 4 || featHasFrac
 }
 
 func looksLikeLIBSVM(sample []byte) bool {
@@ -265,6 +293,7 @@ func looksLikeRankingTSV(sample []byte) bool {
 func nonEmptyLines(sample []byte, max int) []string {
 	var out []string
 	sc := bufio.NewScanner(strings.NewReader(string(sample)))
+	sc.Buffer(make([]byte, 64*1024), sniffMaxLineCap)
 	for sc.Scan() && len(out) < max {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -281,12 +310,32 @@ func readFileSample(path string, max int) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	buf := make([]byte, max)
-	n, err := f.Read(buf)
-	if err != nil && n == 0 {
-		return nil, err
+	r := bufio.NewReaderSize(f, 64*1024)
+	var out []byte
+	nonEmpty := 0
+	for len(out) < sniffMaxLineCap && (len(out) < max || nonEmpty < 5) {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			out = append(out, line...)
+			t := strings.TrimSpace(string(line))
+			if t != "" && !strings.HasPrefix(t, "#") {
+				nonEmpty++
+			}
+		}
+		if err != nil {
+			if err == io.EOF && len(out) > 0 {
+				break
+			}
+			if len(out) == 0 {
+				return nil, err
+			}
+			break
+		}
 	}
-	return buf[:n], nil
+	if len(out) > sniffMaxLineCap {
+		out = out[:sniffMaxLineCap]
+	}
+	return out, nil
 }
 
 func detectFileFormatByExt(path string) FileFormat {

@@ -53,6 +53,9 @@ func (RMSE) Evaluate(yTrue, yPred []float64) (float64, error) {
 	}
 	var sum float64
 	for i := range yTrue {
+		if !isFiniteMetricVal(yTrue[i]) || !isFiniteMetricVal(yPred[i]) {
+			return 0, fmt.Errorf("rmse: non-finite input at %d", i)
+		}
 		d := yTrue[i] - yPred[i]
 		sum += d * d
 	}
@@ -73,6 +76,9 @@ func (MAE) Evaluate(yTrue, yPred []float64) (float64, error) {
 	}
 	var sum float64
 	for i := range yTrue {
+		if !isFiniteMetricVal(yTrue[i]) || !isFiniteMetricVal(yPred[i]) {
+			return 0, fmt.Errorf("mae: non-finite input at %d", i)
+		}
 		sum += math.Abs(yTrue[i] - yPred[i])
 	}
 	return sum / float64(len(yTrue)), nil
@@ -93,6 +99,9 @@ func (LogLoss) Evaluate(yTrue, yPred []float64) (float64, error) {
 	const eps = 1e-15
 	var sum float64
 	for i := range yTrue {
+		if !isFiniteMetricVal(yTrue[i]) || !isFiniteMetricVal(yPred[i]) {
+			return 0, fmt.Errorf("logloss: non-finite input at %d", i)
+		}
 		p := clampProb(yPred[i], eps)
 		y := yTrue[i]
 		sum -= y*math.Log(p) + (1-y)*math.Log(1-p)
@@ -114,6 +123,9 @@ func (Error) Evaluate(yTrue, yPred []float64) (float64, error) {
 	}
 	wrong := 0
 	for i := range yTrue {
+		if !isFiniteMetricVal(yTrue[i]) || !isFiniteMetricVal(yPred[i]) {
+			return 0, fmt.Errorf("error: non-finite input at %d", i)
+		}
 		pred := 0.0
 		if yPred[i] > 0.5 {
 			pred = 1.0
@@ -144,6 +156,9 @@ func (AUC) Evaluate(yTrue, yPred []float64) (float64, error) {
 	pairs := make([]pair, len(yTrue))
 	pos, neg := 0, 0
 	for i := range yTrue {
+		if !isFiniteMetricVal(yPred[i]) || !isFiniteMetricVal(yTrue[i]) {
+			return 0, fmt.Errorf("auc: non-finite input at %d", i)
+		}
 		pairs[i] = pair{yPred[i], yTrue[i]}
 		if yTrue[i] > 0.5 {
 			pos++
@@ -154,14 +169,25 @@ func (AUC) Evaluate(yTrue, yPred []float64) (float64, error) {
 	if pos == 0 || neg == 0 {
 		return 0, fmt.Errorf("auc: need both positive and negative labels")
 	}
-	sort.Slice(pairs, func(i, j int) bool { return pairs[i].score < pairs[j].score })
+	sort.SliceStable(pairs, func(i, j int) bool { return pairs[i].score < pairs[j].score })
 	rankSumPos := 0.0
-	for i, p := range pairs {
-		if p.label > 0.5 {
-			rankSumPos += float64(i + 1)
+	for i := 0; i < len(pairs); {
+		j := i + 1
+		for j < len(pairs) && pairs[j].score == pairs[i].score {
+			j++
 		}
+		// 1-indexed average rank across tied scores [i, j)
+		avgRank := 0.5 * float64((i+1)+j)
+		for k := i; k < j; k++ {
+			if pairs[k].label > 0.5 {
+				rankSumPos += avgRank
+			}
+		}
+		i = j
 	}
-	auc := (rankSumPos - float64(pos*(pos+1))/2) / float64(pos*neg)
+	fPos := float64(pos)
+	fNeg := float64(neg)
+	auc := (rankSumPos - fPos*(fPos+1)/2) / (fPos * fNeg)
 	return auc, nil
 }
 
@@ -173,7 +199,28 @@ type MLogLoss struct {
 func (m MLogLoss) Name() string         { return "mlogloss" }
 func (m MLogLoss) HigherIsBetter() bool { return false }
 func (m MLogLoss) EvaluatePerGroup(yTrue, yPred []float64, groups []int) (float64, error) {
-	return EvaluatePerGroupSplit(m, yTrue, yPred, groups)
+	if len(groups) == 0 {
+		return m.Evaluate(yTrue, yPred)
+	}
+	if m.NumClass <= 0 {
+		return 0, fmt.Errorf("mlogloss: invalid num class")
+	}
+	totalG, err := sumWeightedGroupsSafe(groups)
+	if err != nil || totalG != len(yTrue) || len(yPred) != len(yTrue)*m.NumClass {
+		return 0, fmt.Errorf("mlogloss: per-group length mismatch")
+	}
+	var total float64
+	start := 0
+	for _, g := range groups {
+		end := start + g
+		v, err := m.Evaluate(yTrue[start:end], yPred[start*m.NumClass:end*m.NumClass])
+		if err != nil {
+			return 0, err
+		}
+		total += v
+		start = end
+	}
+	return total / float64(len(groups)), nil
 }
 func (m MLogLoss) Evaluate(yTrue, yPred []float64) (float64, error) {
 	if m.NumClass <= 0 {
@@ -186,11 +233,20 @@ func (m MLogLoss) Evaluate(yTrue, yPred []float64) (float64, error) {
 	const eps = 1e-15
 	var sum float64
 	for i := 0; i < n; i++ {
+		if !isFiniteMetricVal(yTrue[i]) || math.Trunc(yTrue[i]) != yTrue[i] {
+			return 0, fmt.Errorf("mlogloss: non-integer label at %d: %v", i, yTrue[i])
+		}
 		c := int(yTrue[i])
 		if c < 0 || c >= m.NumClass {
 			return 0, fmt.Errorf("mlogloss: invalid label %d", c)
 		}
-		p := clampProb(yPred[i*m.NumClass+c], eps)
+		base := i * m.NumClass
+		for col := 0; col < m.NumClass; col++ {
+			if !isFiniteMetricVal(yPred[base+col]) {
+				return 0, fmt.Errorf("mlogloss: non-finite prediction at %d", base+col)
+			}
+		}
+		p := clampProb(yPred[base+c], eps)
 		sum -= math.Log(p)
 	}
 	return sum / float64(n), nil

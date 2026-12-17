@@ -23,6 +23,11 @@ func ParseXGBoostBinaryFile(filename string) (*XGBoostLoadResult, error) {
 
 // ParseXGBoostBinaryReader 从 reader 解析 XGBoost 二进制模型。
 func ParseXGBoostBinaryReader(reader *bufio.Reader) (*XGBoostLoadResult, error) {
+	if peek, err := reader.Peek(4); err == nil && string(peek) == "binf" {
+		if _, err := reader.Discard(4); err != nil {
+			return nil, err
+		}
+	}
 	header, err := xgbin.ReadModelHeader(reader)
 	if err != nil {
 		return nil, err
@@ -118,6 +123,10 @@ func parseXGBBinaryGBTree(reader *bufio.Reader, header *xgbin.ModelHeader) (*XGB
 		WeightDrop:      weightDrop,
 		Name:            name,
 	}
+	adjustBaseScoreForObjective(header.NameObj, forest)
+	if err := tree.ValidateForestIR(forest); err != nil {
+		return nil, fmt.Errorf("xgb binary: invalid forest: %w", err)
+	}
 
 	return &XGBoostLoadResult{
 		IR: &model.ModelIR{
@@ -141,6 +150,13 @@ func parseXGBBinaryGBLinear(reader *bufio.Reader, header *xgbin.ModelHeader) (*X
 	ng := int(gbModel.Param.NumOutputGroup)
 	if ng <= 0 {
 		ng = 1
+	}
+	if nf < 0 {
+		return nil, fmt.Errorf("xgb binary gblinear: invalid num_feature %d", nf)
+	}
+	needW := (nf + 1) * ng
+	if len(gbModel.Weights) < needW {
+		return nil, fmt.Errorf("xgb binary gblinear: weights length %d < expected %d", len(gbModel.Weights), needW)
 	}
 	weights := make([]float64, len(gbModel.Weights))
 	for i, w := range gbModel.Weights {

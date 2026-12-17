@@ -24,14 +24,8 @@ func gpuMarginPredictEnabled(l *Learner, nRow int) bool {
 	if mode == "" {
 		mode = l.resolveEffectiveAccel(nRow)
 	}
-	switch mode {
-	case AccelModeCPU:
-		return false
-	case AccelModeWebGPU:
-		return nRow >= gpuMarginPredictMinRowsWebGPU && tree.BornWebGPUAvailable()
-	default:
-		return l.useGPUHist && nRow >= gpuMarginPredictMinRowsAuto && tree.BornWebGPUAvailable()
-	}
+	// 默认推理/评估走 Native CPU 路径；仅显式 AccelModeWebGPU 时允许实验性 GPU 预测。
+	return mode == AccelModeWebGPU && nRow >= gpuMarginPredictMinRowsWebGPU && tree.BornWebGPUAvailable()
 }
 
 func (l *Learner) gbtreeForest() *tree.ForestIR {
@@ -67,6 +61,8 @@ func (l *Learner) ensureMarginEngine(forest *tree.ForestIR) *tree.BornEngine {
 }
 
 func (l *Learner) closeMarginEngine() {
+	l.marginMu.Lock()
+	defer l.marginMu.Unlock()
 	if l.marginEngine != nil {
 		_ = l.marginEngine.Close()
 		l.marginEngine = nil
@@ -106,13 +102,20 @@ func (l *Learner) predictMarginsInternal(dm data.Matrix, out []float64, allowGPU
 		}
 	}
 	l.booster.PredictMargins(dm, out)
+	l.marginMu.Lock()
 	l.marginPredictCPU++
+	l.marginMu.Unlock()
 }
 
 func (l *Learner) tryBornGPUPredict(dm data.Matrix, out []float64, n int) (ok bool) {
+	l.marginMu.Lock()
+	defer l.marginMu.Unlock()
 	defer func() {
 		if r := recover(); r != nil {
-			l.closeMarginEngine()
+			if l.marginEngine != nil {
+				_ = l.marginEngine.Close()
+				l.marginEngine = nil
+			}
 			log.Printf("[leaves/train] accel: gpu margin predict error (%v), fallback cpu", r)
 			ok = false
 		}

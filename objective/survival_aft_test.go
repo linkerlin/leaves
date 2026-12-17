@@ -44,3 +44,53 @@ func TestAFTGradHessBatchMatchesScalar(t *testing.T) {
 		}
 	}
 }
+
+func TestAFTAllCensoringModesGradAndHessMatchFD(t *testing.T) {
+	cases := []struct {
+		name string
+		iv   data.AFTInterval
+		pred float64
+		w    float64
+	}{
+		{"exact", data.AFTInterval{Lower: 2.5, Upper: 2.5}, 0.4, 1.5},
+		{"right_censored", data.AFTInterval{Lower: 3.0, Upper: math.Inf(1)}, 0.2, 2.0},
+		{"left_censored", data.AFTInterval{Lower: 0, Upper: 2.0}, -0.3, 1.2},
+		{"interval_censored", data.AFTInterval{Lower: 1.0, Upper: 5.0}, 0.3, 1.4},
+		{"interval_large_r", data.AFTInterval{Lower: 50.0, Upper: 80.0}, -2.0, 1.0},
+	}
+
+	loss := func(p, w float64, iv data.AFTInterval) float64 {
+		mu := math.Exp(p)
+		L, U := iv.Lower, iv.Upper
+		if math.IsInf(U, 1) {
+			return w * (L / mu)
+		}
+		if L == U {
+			return w * (p + L/mu)
+		}
+		if L == 0 {
+			rU := U / mu
+			return -w * math.Log(-math.Expm1(-rU))
+		}
+		rL := L / mu
+		rU := U / mu
+		return -w * (-rL + math.Log(-math.Expm1(-(rU - rL))))
+	}
+
+	const eps = 1e-6
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g, h := aftIntervalGradHess(tc.pred, tc.w, tc.iv)
+			fdG := (loss(tc.pred+eps, tc.w, tc.iv) - loss(tc.pred-eps, tc.w, tc.iv)) / (2 * eps)
+			if math.Abs(g-fdG) > 1e-5 {
+				t.Fatalf("%s grad=%.10f fd=%.10f", tc.name, g, fdG)
+			}
+			gPlus, _ := aftIntervalGradHess(tc.pred+eps, tc.w, tc.iv)
+			gMinus, _ := aftIntervalGradHess(tc.pred-eps, tc.w, tc.iv)
+			fdH := (gPlus - gMinus) / (2 * eps)
+			if math.Abs(h-fdH) > 1e-4 {
+				t.Fatalf("%s hess=%.10f fd=%.10f", tc.name, h, fdH)
+			}
+		})
+	}
+}

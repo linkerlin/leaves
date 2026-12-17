@@ -5,9 +5,23 @@ import (
 	"math"
 )
 
-// ApplyXGBCategoricalSplits 将 XGBoost JSON 分类分裂元数据写入 TreeIR。
+// ApplyXGBCategoricalSplits 将 XGBoost JSON 分类分裂元数据写入 TreeIR（当 TreeIR 与原始节点号一致时使用）。
 func ApplyXGBCategoricalSplits(
 	t *TreeIR,
+	splitType []int,
+	categories []int32,
+	categoriesNodes []int32,
+	categoriesSegments []int64,
+	categoriesSizes []int64,
+) {
+	ApplyXGBCategoricalSplitsMapped(t, nil, splitType, categories, categoriesNodes, categoriesSegments, categoriesSizes)
+}
+
+// ApplyXGBCategoricalSplitsMapped 将 XGBoost JSON 分类分裂元数据按 origToCompact 映射写入压缩后的 TreeIR，
+// 修复深度>=2 树因 DFS 压缩导致的节点编号错位，并启用 XGBoost 命中走右分支语义（XGBCatRight=true）。
+func ApplyXGBCategoricalSplitsMapped(
+	t *TreeIR,
+	origToCompact []int32,
 	splitType []int,
 	categories []int32,
 	categoriesNodes []int32,
@@ -28,42 +42,54 @@ func ApplyXGBCategoricalSplits(
 		t.CatSmall = growBoolSlice(t.CatSmall, nNodes)
 	}
 
-	catCnt := 0
-	lastCatNode := int32(-1)
-	if len(categoriesNodes) > 0 {
-		lastCatNode = categoriesNodes[0]
+	resolveCompact := func(origIdx int) int {
+		if len(origToCompact) == 0 {
+			return origIdx
+		}
+		if origIdx < 0 || origIdx >= len(origToCompact) {
+			return -1
+		}
+		return int(origToCompact[origIdx])
 	}
 
 	var allBits []uint32
 	t.CatBoundaries = []uint32{0}
+	hasAnyCat := false
 
-	for nidx := 0; nidx < nNodes && nidx < len(splitType); nidx++ {
-		if splitType[nidx] != 1 {
+	for origIdx, st := range splitType {
+		if st != 1 {
 			continue
 		}
-		t.IsCategorical[nidx] = true
-		if int32(nidx) != lastCatNode {
+		cIdx := resolveCompact(origIdx)
+		if cIdx >= 0 && cIdx < nNodes {
+			t.IsCategorical[cIdx] = true
+			hasAnyCat = true
+		}
+	}
+
+	for catCnt, origNode := range categoriesNodes {
+		cIdx := resolveCompact(int(origNode))
+		if cIdx < 0 || cIdx >= nNodes {
 			continue
 		}
 		if catCnt >= len(categoriesSegments) || catCnt >= len(categoriesSizes) {
 			break
 		}
+		t.IsCategorical[cIdx] = true
+		hasAnyCat = true
+
 		jBegin := int(categoriesSegments[catCnt])
 		jEnd := jBegin + int(categoriesSizes[catCnt])
 		if jBegin < 0 || jEnd > len(categories) || jEnd <= jBegin {
-			catCnt++
-			if catCnt < len(categoriesNodes) {
-				lastCatNode = categoriesNodes[catCnt]
-			} else {
-				lastCatNode = -1
-			}
 			continue
 		}
 
+		const maxXGBCatID = 1 << 20
 		maxCat := int32(0)
 		for j := jBegin; j < jEnd; j++ {
-			if categories[j] > maxCat {
-				maxCat = categories[j]
+			cat := categories[j]
+			if cat >= 0 && cat <= maxXGBCatID && cat > maxCat {
+				maxCat = cat
 			}
 		}
 		nCats := int(maxCat) + 1
@@ -71,25 +97,21 @@ func ApplyXGBCategoricalSplits(
 		words := make([]uint32, nWords)
 		for j := jBegin; j < jEnd; j++ {
 			cat := categories[j]
-			if cat < 0 {
+			if cat < 0 || cat > maxXGBCatID {
 				continue
 			}
 			words[cat/32] |= 1 << (cat % 32)
 		}
 
 		catIdx := len(t.CatBoundaries) - 1
-		t.SplitThreshold[nidx] = float64(catIdx)
+		t.SplitThreshold[cIdx] = float64(catIdx)
 		allBits = append(allBits, words...)
 		t.CatBoundaries = append(t.CatBoundaries, uint32(len(allBits)))
-
-		catCnt++
-		if catCnt < len(categoriesNodes) {
-			lastCatNode = categoriesNodes[catCnt]
-		} else {
-			lastCatNode = -1
-		}
 	}
 	t.CatThresholds = allBits
+	if hasAnyCat {
+		t.XGBCatRight = true
+	}
 }
 
 func growBoolSlice(s []bool, n int) []bool {

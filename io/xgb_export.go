@@ -1,12 +1,14 @@
 package io
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
+	"math"
 	"strconv"
 
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 	"github.com/linkerlin/leaves/v2/model"
 	"github.com/linkerlin/leaves/v2/tree"
 )
@@ -16,23 +18,25 @@ func ExportXGBoostJSON(w io.Writer, ir *model.ModelIR, objective string) error {
 	if ir == nil || ir.Forest == nil {
 		return fmt.Errorf("xgb export: nil forest")
 	}
-	doc := buildXGBExportDoc(ir, objective)
+	doc, err := buildXGBExportDoc(ir, objective)
+	if err != nil {
+		return err
+	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(doc)
 }
 
-// ExportXGBoostJSONFile 导出到文件。
+// ExportXGBoostJSONFile 原子导出到文件。
 func ExportXGBoostJSONFile(path string, ir *model.ModelIR, objective string) error {
-	f, err := os.Create(path)
-	if err != nil {
+	var buf bytes.Buffer
+	if err := ExportXGBoostJSON(&buf, ir, objective); err != nil {
 		return err
 	}
-	defer f.Close()
-	return ExportXGBoostJSON(f, ir, objective)
+	return fsatomic.WriteFileAtomic(path, buf.Bytes(), 0o644)
 }
 
-func buildXGBExportDoc(ir *model.ModelIR, objective string) map[string]interface{} {
+func buildXGBExportDoc(ir *model.ModelIR, objective string) (map[string]interface{}, error) {
 	f := ir.Forest
 	boosterName := "gbtree"
 	if ir.Kind == model.KindDART || f.Name == "leaves.dart" || f.Name == "xgboost.dart" {
@@ -42,18 +46,17 @@ func buildXGBExportDoc(ir *model.ModelIR, objective string) map[string]interface
 	if numClass <= 1 {
 		numClass = 0
 	}
-	baseScoreStr := formatBaseScore(f)
+	baseScoreStr := formatBaseScore(f, objective)
 	trees := make([]map[string]interface{}, len(f.Trees))
 	for i := range f.Trees {
-		if i < len(f.XGBTreesRaw) && len(f.XGBTreesRaw[i]) > 0 {
-			var treeObj map[string]interface{}
-			if json.Unmarshal(f.XGBTreesRaw[i], &treeObj) == nil {
-				treeObj["id"] = i
-				trees[i] = treeObj
-				continue
-			}
+		if f.Trees[i].OutputDim > 1 {
+			return nil, fmt.Errorf("xgb export: tree %d vector leaves (OutputDim=%d) not supported in scalar flat export", i, f.Trees[i].OutputDim)
 		}
-		trees[i] = exportTreeJSON(&f.Trees[i], i)
+		expTree, err := exportTreeJSON(&f.Trees[i], i)
+		if err != nil {
+			return nil, fmt.Errorf("xgb export tree %d: %w", i, err)
+		}
+		trees[i] = expTree
 	}
 	modelObj := map[string]interface{}{
 		"gbtree_model_param": map[string]string{
@@ -113,14 +116,30 @@ func buildXGBExportDoc(ir *model.ModelIR, objective string) map[string]interface
 				"name": objective,
 			},
 		},
-	}
+	}, nil
 }
 
-func formatBaseScore(f *tree.ForestIR) string {
+func formatBaseScore(f *tree.ForestIR, objective string) string {
+	encodeScore := func(m float64) float64 {
+		switch objective {
+		case "binary:logistic", "reg:logistic":
+			// Inverse of probabilityToLogit: margin -> probability in (0,1).
+			if m >= 0 {
+				return 1.0 / (1.0 + math.Exp(-m))
+			}
+			em := math.Exp(m)
+			return em / (1.0 + em)
+		case "reg:gamma", "count:poisson", "reg:tweedie":
+			// Inverse of responseMeanToLogMargin: log(mean) -> mean.
+			return math.Exp(m)
+		default:
+			return m
+		}
+	}
 	if len(f.BaseScores) > 0 {
 		parts := make([]string, len(f.BaseScores))
 		for i, v := range f.BaseScores {
-			parts[i] = formatSci(v)
+			parts[i] = formatSci(encodeScore(v))
 		}
 		s := "["
 		for i, p := range parts {
@@ -131,15 +150,18 @@ func formatBaseScore(f *tree.ForestIR) string {
 		}
 		return s + "]"
 	}
-	return formatSci(f.BaseScore)
+	return formatSci(encodeScore(f.BaseScore))
 }
 
 func formatSci(v float64) string {
 	return strconv.FormatFloat(v, 'E', -1, 64)
 }
 
-func exportTreeJSON(t *tree.TreeIR, id int) map[string]interface{} {
-	x := treeIRToXGBFlat(t)
+func exportTreeJSON(t *tree.TreeIR, id int) (map[string]interface{}, error) {
+	x, err := treeIRToXGBFlat(t)
+	if err != nil {
+		return nil, err
+	}
 	out := map[string]interface{}{
 		"id": id,
 		"tree_param": map[string]string{
@@ -173,7 +195,7 @@ func exportTreeJSON(t *tree.TreeIR, id int) map[string]interface{} {
 		out["categories_segments"] = []int64{}
 		out["categories_sizes"] = []int64{}
 	}
-	return out
+	return out, nil
 }
 
 type xgbFlatTree struct {
@@ -194,10 +216,10 @@ type xgbFlatTree struct {
 	categoriesSizes    []int64
 }
 
-func treeIRToXGBFlat(t *tree.TreeIR) xgbFlatTree {
+func treeIRToXGBFlat(t *tree.TreeIR) (xgbFlatTree, error) {
 	out := xgbFlatTree{}
 	if t == nil {
-		return out
+		return out, nil
 	}
 	if t.NumNodes == 0 {
 		lv := 0.0
@@ -212,7 +234,14 @@ func treeIRToXGBFlat(t *tree.TreeIR) xgbFlatTree {
 		out.splitType = []int{0}
 		out.defaultLeft = []int{0}
 		out.baseWeights = []float64{lv}
-		return out
+		return out, nil
+	}
+	if t.NumNodes < 0 ||
+		len(t.SplitFeature) < t.NumNodes ||
+		len(t.SplitThreshold) < t.NumNodes ||
+		len(t.LeftChild) < t.NumNodes ||
+		len(t.RightChild) < t.NumNodes {
+		return out, fmt.Errorf("malformed tree IR arrays for NumNodes=%d", t.NumNodes)
 	}
 
 	var left, right []int32
@@ -228,6 +257,7 @@ func treeIRToXGBFlat(t *tree.TreeIR) xgbFlatTree {
 	var lossChanges []float64
 	var sumHessian []float64
 	maxFeat := 0
+	visited := make([]bool, t.NumNodes)
 
 	statForNode := func(nodeIdx int) (float64, float64) {
 		lc, sh := 0.0, 0.0
@@ -254,8 +284,15 @@ func treeIRToXGBFlat(t *tree.TreeIR) xgbFlatTree {
 		return idx
 	}
 
-	var build func(nodeIdx int) int32
-	build = func(nodeIdx int) int32 {
+	var build func(nodeIdx int) (int32, error)
+	build = func(nodeIdx int) (int32, error) {
+		if nodeIdx < 0 || nodeIdx >= t.NumNodes {
+			return 0, fmt.Errorf("tree node index %d out of range [0,%d)", nodeIdx, t.NumNodes)
+		}
+		if visited[nodeIdx] {
+			return 0, fmt.Errorf("cycle detected at node %d", nodeIdx)
+		}
+		visited[nodeIdx] = true
 		xgbIdx := int32(len(left))
 		feat := int(t.SplitFeature[nodeIdx])
 		if feat+1 > maxFeat {
@@ -267,10 +304,28 @@ func treeIRToXGBFlat(t *tree.TreeIR) xgbFlatTree {
 			dfl = 1
 		}
 		st := 0
+		flipChildren := false
 		if nodeIdx < len(t.IsCategorical) && t.IsCategorical[nodeIdx] {
 			st = 1
 			cond = 1e-45
-			appendXGBCatFromTreeIR(t, nodeIdx, xgbIdx, &categories, &categoriesNodes, &categoriesSegments, &categoriesSizes)
+			if err := appendXGBCatFromTreeIR(t, nodeIdx, xgbIdx, &categories, &categoriesNodes, &categoriesSegments, &categoriesSizes); err != nil {
+				return 0, err
+			}
+			// XGBoost split_type=1 约定命中走右分支（XGBCatRight=true）；若源树为命中走左，则互换左右子节点并翻转默认方向。
+			if !t.XGBCatRight {
+				flipChildren = true
+				dfl = 1 - dfl
+			}
+		} else if !t.SplitStrictLess && !math.IsNaN(cond) && !math.IsInf(cond, 0) {
+			c32 := float32(cond)
+			if !math.IsInf(float64(c32), 0) {
+				if float64(c32) <= cond {
+					c32 = math.Nextafter32(c32, float32(math.Inf(1)))
+				}
+				if !math.IsInf(float64(c32), 0) {
+					cond = float64(c32)
+				}
+			}
 		}
 		left = append(left, 0)
 		right = append(right, 0)
@@ -278,26 +333,40 @@ func treeIRToXGBFlat(t *tree.TreeIR) xgbFlatTree {
 		splitCond = append(splitCond, cond)
 		splitType = append(splitType, st)
 		defaultLeft = append(defaultLeft, dfl)
+		baseWeights = append(baseWeights, 0)
 		lc, sh := statForNode(nodeIdx)
 		lossChanges = append(lossChanges, lc)
 		sumHessian = append(sumHessian, sh)
 
 		lcChild := t.LeftChild[nodeIdx]
+		rcChild := t.RightChild[nodeIdx]
+		if flipChildren {
+			lcChild, rcChild = rcChild, lcChild
+		}
 		if lcChild < 0 {
 			left[xgbIdx] = addLeaf(leafScalar(t, lcChild))
 		} else {
-			left[xgbIdx] = build(int(lcChild))
+			childIdx, err := build(int(lcChild))
+			if err != nil {
+				return 0, err
+			}
+			left[xgbIdx] = childIdx
 		}
-		rc := t.RightChild[nodeIdx]
-		if rc < 0 {
-			right[xgbIdx] = addLeaf(leafScalar(t, rc))
+		if rcChild < 0 {
+			right[xgbIdx] = addLeaf(leafScalar(t, rcChild))
 		} else {
-			right[xgbIdx] = build(int(rc))
+			childIdx, err := build(int(rcChild))
+			if err != nil {
+				return 0, err
+			}
+			right[xgbIdx] = childIdx
 		}
-		return xgbIdx
+		return xgbIdx, nil
 	}
 
-	build(0)
+	if _, err := build(0); err != nil {
+		return out, err
+	}
 	out.numNodes = len(left)
 	out.numFeature = maxFeat
 	out.left = left
@@ -313,7 +382,7 @@ func treeIRToXGBFlat(t *tree.TreeIR) xgbFlatTree {
 	out.categoriesNodes = categoriesNodes
 	out.categoriesSegments = categoriesSegments
 	out.categoriesSizes = categoriesSizes
-	return out
+	return out, nil
 }
 
 func appendXGBCatFromTreeIR(
@@ -324,16 +393,52 @@ func appendXGBCatFromTreeIR(
 	nodes *[]int32,
 	segments *[]int64,
 	sizes *[]int64,
-) {
-	catIdx := int(t.SplitThreshold[nodeIdx])
-	if catIdx+1 >= len(t.CatBoundaries) {
-		return
+) error {
+	if nodeIdx < len(t.CatOneHot) && t.CatOneHot[nodeIdx] {
+		v := t.SplitThreshold[nodeIdx]
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > float64(math.MaxInt32) {
+			return fmt.Errorf("invalid one-hot categorical value %v at node %d", v, nodeIdx)
+		}
+		*segments = append(*segments, int64(len(*categories)))
+		*categories = append(*categories, int32(v))
+		*sizes = append(*sizes, 1)
+		*nodes = append(*nodes, flatIdx)
+		return nil
+	}
+	if nodeIdx < len(t.CatSmall) && t.CatSmall[nodeIdx] {
+		v := t.SplitThreshold[nodeIdx]
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return fmt.Errorf("invalid cat-small bitset %v at node %d", v, nodeIdx)
+		}
+		word := uint32(v)
+		*segments = append(*segments, int64(len(*categories)))
+		var nCats int64
+		for b := 0; b < 32; b++ {
+			if (word>>uint(b))&1 != 0 {
+				*categories = append(*categories, int32(b))
+				nCats++
+			}
+		}
+		*sizes = append(*sizes, nCats)
+		*nodes = append(*nodes, flatIdx)
+		return nil
+	}
+	thr := t.SplitThreshold[nodeIdx]
+	if math.IsNaN(thr) || math.IsInf(thr, 0) || thr < 0 || thr > float64(len(t.CatBoundaries)) {
+		return fmt.Errorf("invalid categorical boundary index %v at node %d", thr, nodeIdx)
+	}
+	catIdx := int(thr)
+	if catIdx < 0 || catIdx+1 >= len(t.CatBoundaries) {
+		return fmt.Errorf("categorical boundary %d out of range [0,%d)", catIdx, len(t.CatBoundaries)-1)
 	}
 	start := t.CatBoundaries[catIdx]
 	end := t.CatBoundaries[catIdx+1]
+	if end < start || int(end) > len(t.CatThresholds) {
+		return fmt.Errorf("invalid categorical word span [%d,%d) for node %d", start, end, nodeIdx)
+	}
 	*segments = append(*segments, int64(len(*categories)))
 	var nCats int64
-	for wi := start; wi < end && int(wi) < len(t.CatThresholds); wi++ {
+	for wi := start; wi < end; wi++ {
 		word := t.CatThresholds[wi]
 		baseCat := int(wi-start) * 32
 		for b := 0; b < 32; b++ {
@@ -345,6 +450,7 @@ func appendXGBCatFromTreeIR(
 	}
 	*sizes = append(*sizes, nCats)
 	*nodes = append(*nodes, flatIdx)
+	return nil
 }
 
 func leafScalar(t *tree.TreeIR, leafRef int32) float64 {

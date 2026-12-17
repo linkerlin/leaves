@@ -134,6 +134,7 @@ func sliceDense(d *Dense, idx []int) (*Dense, error) {
 
 func sliceCSR(c *CSR, idx []int) (*CSR, error) {
 	n := len(idx)
+	nrows := c.NumRow()
 	labels := make([]float64, n)
 	var weights []float64
 	if c.W != nil {
@@ -143,12 +144,17 @@ func sliceCSR(c *CSR, idx []int) (*CSR, error) {
 	var cols []int
 	var vals []float64
 	for i, ri := range idx {
+		if ri < 0 || ri >= nrows {
+			return nil, fmt.Errorf("data: csr row %d out of range [0,%d)", ri, nrows)
+		}
 		start := c.Indptr[ri]
 		end := c.Indptr[ri+1]
 		indptr[i] = len(cols)
 		cols = append(cols, c.Cols[start:end]...)
 		vals = append(vals, c.Vals[start:end]...)
-		labels[i] = c.Y[ri]
+		if c.Y != nil {
+			labels[i] = c.Y[ri]
+		}
 		if weights != nil {
 			weights[i] = dataWeightAt(c.W, ri)
 		}
@@ -159,18 +165,43 @@ func sliceCSR(c *CSR, idx []int) (*CSR, error) {
 
 func sliceGeneric(dm Matrix, idx []int) (Matrix, error) {
 	cols := dm.NumCol()
+	nrows := dm.NumRow()
 	n := len(idx)
 	vals := make([]float64, n*cols)
 	labels := make([]float64, n)
+	srcLabels := dm.Labels()
+	srcWeights := dm.Weights()
+	var weights []float64
+	if srcWeights != nil {
+		weights = make([]float64, n)
+	}
 	row := make([]float64, cols)
 	for i, ri := range idx {
+		if ri < 0 || ri >= nrows {
+			return nil, fmt.Errorf("data: row %d out of range [0,%d)", ri, nrows)
+		}
 		if err := dm.Row(ri, row); err != nil {
 			return nil, err
 		}
 		copy(vals[i*cols:(i+1)*cols], row)
-		labels[i] = dm.Labels()[ri]
+		if ri < len(srcLabels) {
+			labels[i] = srcLabels[ri]
+		}
+		if weights != nil {
+			weights[i] = dataWeightAt(srcWeights, ri)
+		}
 	}
-	return NewDense(vals, n, cols, labels, nil)
+	d, err := NewDense(vals, n, cols, labels, weights)
+	if err != nil {
+		return nil, err
+	}
+	if fnm, ok := dm.(FeatureNamesMatrix); ok {
+		d.FNames = append([]string(nil), fnm.FeatureNames()...)
+	}
+	if ftm, ok := dm.(FeatureTypesMatrix); ok {
+		d.FT = append([]FeatureType(nil), ftm.FeatureTypes()...)
+	}
+	return d, nil
 }
 
 func dataWeightAt(w []float64, i int) float64 {

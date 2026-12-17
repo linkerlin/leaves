@@ -13,8 +13,9 @@ import (
 func TestEndToEndSmoke(t *testing.T) {
 	dir := t.TempDir()
 
-	// 2 特征 + 末列 label：y = x0；满足嗅探「≥3 列、全数值」→ label-last。
+	// 带表头 2 特征 + 末列标签 y = x0。
 	var b strings.Builder
+	b.WriteString("x0,x1,y\n")
 	for i := 0; i < 16; i++ {
 		fi := float64(i)
 		b.WriteString(itoa2(fi) + "," + itoa2(fi*2) + "," + itoa2(fi) + "\n")

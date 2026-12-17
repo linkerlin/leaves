@@ -2,20 +2,23 @@ package explain
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/linkerlin/leaves/v2/tree"
 )
 
-// TreeExplainer 基于 Tree SHAP 的可解释器（CPU，margin 空间）。
+// TreeExplainer 基于 Tree SHAP 的可解释器（CPU，margin 空间，tree_path_dependent）。
 type TreeExplainer struct {
 	forest      *tree.ForestIR
 	nFeatures   int
 	nEstimators int
-	// LIB-22 缓存：按树预计算节点覆盖权重与背景（全零）margin。
-	nodeWCache [][]float64
-	treeBase   []float64
+
+	cacheOnce  sync.Once
+	nodeWCache []nodeSplitWeights
+	nodeExp    [][]float64 // 按树预计算的节点条件期望 [NumNodes * dim]
+	treeBase   [][]float64 // 按树预计算的根期望 [dim]
 	pathBufMax int
-	cacheReady bool
+	err        error
 }
 
 // NewTreeExplainer 创建 Tree SHAP 解释器。
@@ -36,32 +39,71 @@ func NewTreeExplainer(f *tree.ForestIR) *TreeExplainer {
 	return e
 }
 
-// ensureCache 预计算每棵树的节点权重与背景 margin（一次；多样本 SHAP 复用）。
+// ensureCache 线程安全预计算每棵树的节点权重、节点期望与病理路径缓冲长度。
 func (e *TreeExplainer) ensureCache() {
-	if e == nil || e.forest == nil || e.cacheReady {
+	if e == nil || e.forest == nil {
 		return
 	}
-	nt := len(e.forest.Trees)
-	e.nodeWCache = make([][]float64, nt)
-	e.treeBase = make([]float64, nt)
-	bg := make([]float64, e.nFeatures)
-	maxPath := 0
-	for ti := range e.forest.Trees {
-		t := &e.forest.Trees[ti]
-		e.nodeWCache[ti] = computeNodeWeightsArr(t)
-		e.treeBase[ti] = predictTreeMargin(t, bg)
-		if n := pathBufLen(t); n > maxPath {
-			maxPath = n
+	e.cacheOnce.Do(func() {
+		if err := checkTreeShapDepth(e.forest); err != nil {
+			e.err = err
+			return
 		}
-	}
-	e.pathBufMax = maxPath
-	if e.pathBufMax < 16 {
-		e.pathBufMax = 16
-	}
-	e.cacheReady = true
+		nt := len(e.forest.Trees)
+		e.nodeWCache = make([]nodeSplitWeights, nt)
+		e.nodeExp = make([][]float64, nt)
+		e.treeBase = make([][]float64, nt)
+		maxPath := 0
+		for ti := range e.forest.Trees {
+			t := &e.forest.Trees[ti]
+			dim := t.OutputDim
+			if dim <= 0 {
+				dim = 1
+			}
+			sw := computeNodeSplitWeights(t)
+			nExp, rExp := computeTreeExpectedValues(t, sw, dim)
+			e.nodeWCache[ti] = sw
+			e.nodeExp[ti] = nExp
+			e.treeBase[ti] = rExp
+			if n := pathBufLen(t); n > maxPath {
+				maxPath = n
+			}
+		}
+		e.pathBufMax = maxPath
+		if e.pathBufMax < 16 {
+			e.pathBufMax = 16
+		}
+	})
 }
 
-// ExpectedValue 返回背景（全零特征）上的 margin 预测（含 BaseScore）。
+func treeScaleFactor(f *tree.ForestIR, treeIdx int) float64 {
+	if f == nil {
+		return 1.0
+	}
+	w := 1.0
+	if treeIdx >= 0 && treeIdx < len(f.WeightDrop) {
+		w = f.WeightDrop[treeIdx]
+	}
+	if f.AverageOutput {
+		d := tree.ForestTreeAverageDenom(f, treeIdx)
+		if d > 0 {
+			w /= d
+		}
+	}
+	return w
+}
+
+func classBaseScore(f *tree.ForestIR, classIdx int) float64 {
+	if f == nil {
+		return 0
+	}
+	if classIdx >= 0 && classIdx < len(f.BaseScores) {
+		return f.BaseScores[classIdx]
+	}
+	return f.BaseScore
+}
+
+// ExpectedValue 返回 tree_path_dependent 基线期望预测（margin 空间，含 BaseScore）。
 func (e *TreeExplainer) ExpectedValue() float64 {
 	vals := e.ExpectedValues()
 	if len(vals) == 0 {
@@ -70,62 +112,105 @@ func (e *TreeExplainer) ExpectedValue() float64 {
 	return vals[0]
 }
 
-// ExpectedValues 返回每个 output group 的背景 margin（全零特征）。
+// ExpectedValues 返回每个 output group 在 tree_path_dependent 下的基线期望 margin。
 func (e *TreeExplainer) ExpectedValues() []float64 {
 	if e == nil || e.forest == nil {
 		return nil
-	}
-	bg := make([]float64, e.nFeatures)
-	return predictForestMargins(e.forest, bg, 0)
-}
-
-// ShapleyValuesMulticlass 计算多类 Tree SHAP，返回 [sample][class][feature]（margin 空间）。
-// 注：返回形状为 [sample][class][feature]（与注释历史一致以测试为准见 shap_multiclass）。
-func (e *TreeExplainer) ShapleyValuesMulticlass(features [][]float64) ([][][]float64, error) {
-	if e == nil || e.forest == nil {
-		return nil, fmt.Errorf("nil explainer")
 	}
 	e.ensureCache()
 	g := e.forest.NumOutputGroups
 	if g <= 0 {
 		g = 1
 	}
+	out := make([]float64, g)
+	for k := 0; k < g; k++ {
+		out[k] = classBaseScore(e.forest, k)
+	}
+	for ti := range e.forest.Trees {
+		t := &e.forest.Trees[ti]
+		scale := treeScaleFactor(e.forest, ti)
+		if scale == 0 {
+			continue
+		}
+		if t.OutputDim > 1 {
+			for d := 0; d < t.OutputDim && d < g && d < len(e.treeBase[ti]); d++ {
+				out[d] += scale * e.treeBase[ti][d]
+			}
+			continue
+		}
+		c := treeClassIndex(e.forest, ti)
+		if c >= 0 && c < g && len(e.treeBase[ti]) > 0 {
+			out[c] += scale * e.treeBase[ti][0]
+		}
+	}
+	return out
+}
+
+// ShapleyValuesMulticlass 计算多类 Tree SHAP，返回 [sample][class][feature]（margin 空间）。
+func (e *TreeExplainer) ShapleyValuesMulticlass(features [][]float64) ([][][]float64, error) {
+	if e == nil || e.forest == nil {
+		return nil, fmt.Errorf("nil explainer")
+	}
+	e.ensureCache()
+	if e.err != nil {
+		return nil, e.err
+	}
+	g := e.forest.NumOutputGroups
+	if g <= 0 {
+		g = 1
+	}
+	maxDim := g
+	for ti := range e.forest.Trees {
+		if d := e.forest.Trees[ti].OutputDim; d > maxDim {
+			maxDim = d
+		}
+	}
 	out := make([][][]float64, len(features))
-	treePhi := make([]float64, e.nFeatures)
+	treePhi := make([]float64, maxDim*e.nFeatures)
 	pathBuf := make([]pathElement, e.pathBufMax)
 	xMissing := make([]bool, e.nFeatures)
+
 	for i, x := range features {
 		if len(x) < e.nFeatures {
 			return nil, fmt.Errorf("sample %d: need %d features, got %d", i, e.nFeatures, len(x))
 		}
 		for j := 0; j < e.nFeatures; j++ {
-			xMissing[j] = x[j] != x[j] // NaN
+			xMissing[j] = x[j] != x[j]
 		}
 		phi := make([][]float64, g)
 		for k := 0; k < g; k++ {
 			phi[k] = make([]float64, e.nFeatures)
 		}
 		for ti := range e.forest.Trees {
-			classIdx := treeClassIndex(e.forest, ti)
-			clearFloats(treePhi)
+			scale := treeScaleFactor(e.forest, ti)
+			if scale == 0 {
+				continue
+			}
 			t := &e.forest.Trees[ti]
-			treeShapFastReuse(t, x, xMissing, e.nodeWCache[ti], pathBuf, treePhi)
-			treeMargin := predictTreeMargin(t, x)
-			treeBase := e.treeBase[ti]
-			treeSum := 0.0
-			for _, v := range treePhi {
-				treeSum += v
+			dim := t.OutputDim
+			if dim <= 1 {
+				dim = 1
 			}
-			// residual 归到根分裂特征（path 上首特征恒为根）
-			residual := (treeMargin - treeBase) - treeSum
-			if t.NumNodes > 0 {
-				f := int(t.SplitFeature[0])
-				if f >= 0 && f < len(treePhi) {
-					treePhi[f] += residual
+			need := dim * e.nFeatures
+			if need > len(treePhi) {
+				treePhi = make([]float64, need)
+			}
+			clearFloats(treePhi[:need])
+			treeShapFastReuse(t, x, xMissing, e.nodeWCache[ti], pathBuf, treePhi[:need], scale)
+			if dim > 1 {
+				for d := 0; d < dim && d < g; d++ {
+					base := d * e.nFeatures
+					for f := 0; f < e.nFeatures; f++ {
+						phi[d][f] += treePhi[base+f]
+					}
 				}
-			}
-			for f, v := range treePhi {
-				phi[classIdx][f] += v
+			} else {
+				classIdx := treeClassIndex(e.forest, ti)
+				if classIdx >= 0 && classIdx < g {
+					for f := 0; f < e.nFeatures; f++ {
+						phi[classIdx][f] += treePhi[f]
+					}
+				}
 			}
 		}
 		out[i] = phi
@@ -133,7 +218,7 @@ func (e *TreeExplainer) ShapleyValuesMulticlass(features [][]float64) ([][][]flo
 	return out, nil
 }
 
-// ShapleyValues 计算精确 Tree SHAP（单输出，margin 空间，tree_path_dependent + 背景残差校正）。
+// ShapleyValues 计算精确 Tree SHAP（单输出，margin 空间，tree_path_dependent）。
 func (e *TreeExplainer) ShapleyValues(features [][]float64) ([][]float64, error) {
 	if e == nil || e.forest == nil {
 		return nil, fmt.Errorf("nil explainer")
@@ -142,8 +227,10 @@ func (e *TreeExplainer) ShapleyValues(features [][]float64) ([][]float64, error)
 		return nil, fmt.Errorf("multiclass: use ShapleyValuesMulticlass")
 	}
 	e.ensureCache()
+	if e.err != nil {
+		return nil, e.err
+	}
 	out := make([][]float64, len(features))
-	treePhi := make([]float64, e.nFeatures)
 	pathBuf := make([]pathElement, e.pathBufMax)
 	xMissing := make([]bool, e.nFeatures)
 	for i, x := range features {
@@ -155,32 +242,19 @@ func (e *TreeExplainer) ShapleyValues(features [][]float64) ([][]float64, error)
 		}
 		phi := make([]float64, e.nFeatures)
 		for ti := range e.forest.Trees {
-			clearFloats(treePhi)
+			scale := treeScaleFactor(e.forest, ti)
+			if scale == 0 {
+				continue
+			}
 			t := &e.forest.Trees[ti]
-			treeShapFastReuse(t, x, xMissing, e.nodeWCache[ti], pathBuf, treePhi)
-			treeMargin := predictTreeMargin(t, x)
-			treeBase := e.treeBase[ti]
-			treeSum := 0.0
-			for _, v := range treePhi {
-				treeSum += v
-			}
-			residual := (treeMargin - treeBase) - treeSum
-			if t.NumNodes > 0 {
-				f := int(t.SplitFeature[0])
-				if f >= 0 && f < len(treePhi) {
-					treePhi[f] += residual
-				}
-			}
-			for f, v := range treePhi {
-				phi[f] += v
-			}
+			treeShapFastReuse(t, x, xMissing, e.nodeWCache[ti], pathBuf, phi, scale)
 		}
 		out[i] = phi
 	}
 	return out, nil
 }
 
-// InteractionValues 计算 Tree SHAP 交互值（单输出，margin，tree_path_dependent，背景=全零）。
+// InteractionValues 计算 Tree SHAP 交互值（单输出，margin 空间，tree_path_dependent）。
 // 返回 [sample][feature][feature]；对角元满足 Σ_j φ_ij = 主效应 φ_i。
 func (e *TreeExplainer) InteractionValues(features [][]float64) ([][][]float64, error) {
 	if e == nil || e.forest == nil {
@@ -193,6 +267,11 @@ func (e *TreeExplainer) InteractionValues(features [][]float64) ([][][]float64, 
 	if err != nil {
 		return nil, err
 	}
+	e.ensureCache()
+	if e.err != nil {
+		return nil, e.err
+	}
+	pathBuf := make([]pathElement, e.pathBufMax)
 	out := make([][][]float64, len(features))
 	for i, x := range features {
 		n := e.nFeatures
@@ -201,9 +280,12 @@ func (e *TreeExplainer) InteractionValues(features [][]float64) ([][][]float64, 
 			mat[j] = make([]float64, n)
 		}
 		for ti := range e.forest.Trees {
-			treeInteractionFast(&e.forest.Trees[ti], x, mat)
+			scale := treeScaleFactor(e.forest, ti)
+			if scale == 0 {
+				continue
+			}
+			treeInteractionFast(&e.forest.Trees[ti], x, e.nodeWCache[ti], pathBuf, mat, scale)
 		}
-		// 对角元 = 主效应 − 非对角列和，保证 Σ_j φ_ij = φ_i
 		for fi := 0; fi < n; fi++ {
 			rowSum := 0.0
 			for fj := 0; fj < n; fj++ {
@@ -218,13 +300,17 @@ func (e *TreeExplainer) InteractionValues(features [][]float64) ([][][]float64, 
 	return out, nil
 }
 
-// ApproximateContributions Saabas 近似贡献（沿实例路径，margin 空间）。
+// ApproximateContributions Saabas 近似贡献（沿样本路径的条件期望差分，margin 空间）。
 func (e *TreeExplainer) ApproximateContributions(features [][]float64) ([][]float64, error) {
 	if e == nil || e.forest == nil {
 		return nil, fmt.Errorf("nil explainer")
 	}
 	if e.forest.NumOutputGroups > 1 {
 		return nil, fmt.Errorf("multiclass: use ApproximateContributionsMulticlass")
+	}
+	e.ensureCache()
+	if e.err != nil {
+		return nil, e.err
 	}
 	out := make([][]float64, len(features))
 	for i, x := range features {
@@ -233,7 +319,11 @@ func (e *TreeExplainer) ApproximateContributions(features [][]float64) ([][]floa
 		}
 		phi := make([]float64, e.nFeatures)
 		for ti := range e.forest.Trees {
-			saabasTree(&e.forest.Trees[ti], x, phi)
+			scale := treeScaleFactor(e.forest, ti)
+			if scale == 0 {
+				continue
+			}
+			saabasTreeScalar(&e.forest.Trees[ti], e.nodeExp[ti], x, phi, scale)
 		}
 		out[i] = phi
 	}
@@ -246,35 +336,51 @@ func (e *TreeExplainer) InteractionValuesMulticlass(features [][]float64) ([][][
 	if err != nil {
 		return nil, err
 	}
+	e.ensureCache()
+	if e.err != nil {
+		return nil, e.err
+	}
 	g := e.forest.NumOutputGroups
 	if g <= 0 {
 		g = 1
 	}
+	pathBuf := make([]pathElement, e.pathBufMax)
 	out := make([][][][]float64, len(features))
 	for i, x := range features {
+		n := e.nFeatures
 		perClass := make([][][]float64, g)
 		for k := 0; k < g; k++ {
-			n := e.nFeatures
 			mat := make([][]float64, n)
 			for j := range mat {
 				mat[j] = make([]float64, n)
 			}
-			for ti := range e.forest.Trees {
-				if treeClassIndex(e.forest, ti) != k {
-					continue
-				}
-				treeInteractionFast(&e.forest.Trees[ti], x, mat)
+			perClass[k] = mat
+		}
+		for ti := range e.forest.Trees {
+			scale := treeScaleFactor(e.forest, ti)
+			if scale == 0 {
+				continue
 			}
+			t := &e.forest.Trees[ti]
+			if t.OutputDim > 1 {
+				treeInteractionFastVector(t, x, e.nodeWCache[ti], pathBuf, perClass, scale)
+			} else {
+				k := treeClassIndex(e.forest, ti)
+				if k >= 0 && k < g {
+					treeInteractionFast(t, x, e.nodeWCache[ti], pathBuf, perClass[k], scale)
+				}
+			}
+		}
+		for k := 0; k < g; k++ {
 			for fi := 0; fi < n; fi++ {
 				rowSum := 0.0
 				for fj := 0; fj < n; fj++ {
 					if fi != fj {
-						rowSum += mat[fi][fj]
+						rowSum += perClass[k][fi][fj]
 					}
 				}
-				mat[fi][fi] = main[i][k][fi] - rowSum
+				perClass[k][fi][fi] = main[i][k][fi] - rowSum
 			}
-			perClass[k] = mat
 		}
 		out[i] = perClass
 	}
@@ -285,6 +391,10 @@ func (e *TreeExplainer) InteractionValuesMulticlass(features [][]float64) ([][][
 func (e *TreeExplainer) ApproximateContributionsMulticlass(features [][]float64) ([][][]float64, error) {
 	if e == nil || e.forest == nil {
 		return nil, fmt.Errorf("nil explainer")
+	}
+	e.ensureCache()
+	if e.err != nil {
+		return nil, e.err
 	}
 	g := e.forest.NumOutputGroups
 	if g <= 0 {
@@ -300,52 +410,102 @@ func (e *TreeExplainer) ApproximateContributionsMulticlass(features [][]float64)
 			phi[k] = make([]float64, e.nFeatures)
 		}
 		for ti := range e.forest.Trees {
-			classIdx := treeClassIndex(e.forest, ti)
-			saabasTree(&e.forest.Trees[ti], x, phi[classIdx])
+			scale := treeScaleFactor(e.forest, ti)
+			if scale == 0 {
+				continue
+			}
+			t := &e.forest.Trees[ti]
+			if t.OutputDim > 1 {
+				saabasTreeVector(t, e.nodeExp[ti], x, phi, scale)
+			} else {
+				k := treeClassIndex(e.forest, ti)
+				if k >= 0 && k < g {
+					saabasTreeScalar(t, e.nodeExp[ti], x, phi[k], scale)
+				}
+			}
 		}
 		out[i] = phi
 	}
 	return out, nil
 }
 
-func treePathFeatures(t *tree.TreeIR, x []float64) []int {
-	if t.NumNodes == 0 {
-		return nil
-	}
-	var path []int
-	nodeIdx := int32(0)
-	for {
-		feat := int(t.SplitFeature[nodeIdx])
-		path = append(path, feat)
-		goLeft := treeDecision(t, int(nodeIdx), x)
-		leftIsLeaf := t.LeftChild[nodeIdx] < 0
-		rightIsLeaf := t.RightChild[nodeIdx] < 0
-		if goLeft {
-			if leftIsLeaf {
-				break
+func nodeExpectedAt(t *tree.TreeIR, nodeExp []float64, nodeIdx int32, dim int) []float64 {
+	out := make([]float64, dim)
+	if nodeIdx < 0 {
+		leafIdx := int(^nodeIdx)
+		base := leafIdx * dim
+		for d := 0; d < dim; d++ {
+			if base+d >= 0 && base+d < len(t.LeafValue) {
+				out[d] = t.LeafValue[base+d]
 			}
-			nodeIdx = t.LeftChild[nodeIdx]
-		} else {
-			if rightIsLeaf {
-				break
-			}
-			nodeIdx = t.RightChild[nodeIdx]
 		}
+		return out
 	}
-	return path
+	ni := int(nodeIdx)
+	base := ni * dim
+	if base >= 0 && base+dim <= len(nodeExp) {
+		copy(out, nodeExp[base:base+dim])
+	}
+	return out
 }
 
-// saabasTree 沿实例路径的 Saabas 近似。
-func saabasTree(t *tree.TreeIR, x []float64, phi []float64) {
-	path := treePathFeatures(t, x)
-	if len(path) == 0 {
+// saabasTreeScalar 沿样本决策路径计算真实的 Saabas 条件期望差：Δ = E[child] - E[parent]。
+func saabasTreeScalar(t *tree.TreeIR, nodeExp []float64, x []float64, phi []float64, scale float64) {
+	if t == nil || t.NumNodes == 0 || scale == 0 {
 		return
 	}
-	leafVal := predictTreeMargin(t, x)
-	share := leafVal / float64(len(path))
-	for _, feat := range path {
-		if feat >= 0 && feat < len(phi) {
-			phi[feat] += share
+	nodeIdx := int32(0)
+	curExp := nodeExpectedAt(t, nodeExp, 0, 1)[0]
+	for steps := 0; steps < t.NumNodes && nodeIdx >= 0; steps++ {
+		ni := int(nodeIdx)
+		feat := int(t.SplitFeature[ni])
+		var next int32
+		if treeDecision(t, ni, x) {
+			next = t.LeftChild[ni]
+		} else {
+			next = t.RightChild[ni]
 		}
+		nextExp := nodeExpectedAt(t, nodeExp, next, 1)[0]
+		if feat >= 0 && feat < len(phi) {
+			phi[feat] += scale * (nextExp - curExp)
+		}
+		if next < 0 {
+			break
+		}
+		curExp = nextExp
+		nodeIdx = next
+	}
+}
+
+func saabasTreeVector(t *tree.TreeIR, nodeExp []float64, x []float64, phi [][]float64, scale float64) {
+	if t == nil || t.NumNodes == 0 || scale == 0 {
+		return
+	}
+	dim := t.OutputDim
+	if dim <= 0 {
+		dim = 1
+	}
+	nodeIdx := int32(0)
+	curExp := nodeExpectedAt(t, nodeExp, 0, dim)
+	for steps := 0; steps < t.NumNodes && nodeIdx >= 0; steps++ {
+		ni := int(nodeIdx)
+		feat := int(t.SplitFeature[ni])
+		var next int32
+		if treeDecision(t, ni, x) {
+			next = t.LeftChild[ni]
+		} else {
+			next = t.RightChild[ni]
+		}
+		nextExp := nodeExpectedAt(t, nodeExp, next, dim)
+		for d := 0; d < dim && d < len(phi); d++ {
+			if feat >= 0 && feat < len(phi[d]) {
+				phi[d][feat] += scale * (nextExp[d] - curExp[d])
+			}
+		}
+		if next < 0 {
+			break
+		}
+		curExp = nextExp
+		nodeIdx = next
 	}
 }

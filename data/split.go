@@ -1,8 +1,8 @@
 package data
 
 import (
+	"bytes"
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -12,6 +12,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 )
 
 // SplitOptions 数据集切分选项（WP-23）。
@@ -104,9 +107,6 @@ func SplitDataset(opts SplitOptions) (*SplitReport, error) {
 	if len(ratios) != 2 && len(ratios) != 3 {
 		return nil, fmt.Errorf("data: split ratios len must be 2 or 3")
 	}
-	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
-		return nil, err
-	}
 
 	sniff, err := SniffFileFormat(opts.DataPath)
 	if err != nil {
@@ -141,10 +141,9 @@ func SplitDataset(opts SplitOptions) (*SplitReport, error) {
 	reader.LazyQuotes = true
 
 	var header []string
-	var rows [][]string
-	skipped := 0
-	missingCells := 0
+	var rawRows [][]string
 	first := true
+	numCols := 0
 	for {
 		rec, err := reader.Read()
 		if err == io.EOF {
@@ -158,6 +157,7 @@ func SplitDataset(opts SplitOptions) (*SplitReport, error) {
 			for i, s := range rec {
 				header[i] = strings.TrimSpace(s)
 			}
+			numCols = len(header)
 			first = false
 			continue
 		}
@@ -165,33 +165,21 @@ func SplitDataset(opts SplitOptions) (*SplitReport, error) {
 		if len(rec) == 0 {
 			continue
 		}
-		rowMissing := 0
-		for _, c := range rec {
-			if IsMissingCell(c) {
-				rowMissing++
-			}
+		if numCols == 0 {
+			numCols = len(rec)
 		}
-		if rowMissing > 0 {
-			switch policy {
-			case NAPolicySkipRow:
-				skipped++
-				continue
-			case NAPolicyNaN:
-				missingCells += rowMissing
-			default:
-				return nil, fmt.Errorf("data: split encountered missing value; use na-policy=skip-row or na-policy=nan")
-			}
+		if len(rec) != numCols {
+			return nil, fmt.Errorf("data: split row %d has %d cols, expected %d", len(rawRows)+1, len(rec), numCols)
 		}
 		cp := make([]string, len(rec))
 		copy(cp, rec)
-		rows = append(rows, cp)
+		rawRows = append(rawRows, cp)
 	}
-	if len(rows) == 0 {
-		return nil, fmt.Errorf("data: split input has 0 valid rows")
+	if len(rawRows) == 0 {
+		return nil, fmt.Errorf("data: split input has 0 data rows")
 	}
-	numCols := len(rows[0])
 
-	// 解析列索引
+	// 先解析列控制参数（确保先应用 dropSet 再执行 NA 门禁）
 	labelIdx := -1
 	if strings.TrimSpace(opts.LabelCol) != "" {
 		idx, _, err := resolveColSpec(opts.LabelCol, header, numCols)
@@ -240,6 +228,58 @@ func SplitDataset(opts SplitOptions) (*SplitReport, error) {
 			}
 			dropSet[idx] = true
 		}
+	}
+	if labelIdx >= 0 && dropSet[labelIdx] {
+		return nil, fmt.Errorf("data: cannot drop label column %d", labelIdx)
+	}
+	if groupIdx >= 0 && dropSet[groupIdx] {
+		return nil, fmt.Errorf("data: cannot drop group column %d", groupIdx)
+	}
+	if timeIdx >= 0 && dropSet[timeIdx] {
+		return nil, fmt.Errorf("data: cannot drop time column %d", timeIdx)
+	}
+
+	var rows [][]string
+	skipped := 0
+	missingCells := 0
+	for rNo, rec := range rawRows {
+		rowMissing := 0
+		specialMissing := false
+		for ci, c := range rec {
+			if dropSet[ci] {
+				continue
+			}
+			if IsMissingCell(c) {
+				rowMissing++
+				if ci == labelIdx || ci == groupIdx || ci == timeIdx {
+					specialMissing = true
+				}
+			}
+		}
+		if labelIdx >= 0 && !IsMissingCell(rec[labelIdx]) {
+			v, perr := strconv.ParseFloat(strings.TrimSpace(rec[labelIdx]), 64)
+			if perr == nil && (math.IsNaN(v) || math.IsInf(v, 0)) {
+				return nil, fmt.Errorf("data: row %d has non-finite label %q", rNo+1, rec[labelIdx])
+			}
+		}
+		if rowMissing > 0 {
+			switch policy {
+			case NAPolicySkipRow:
+				skipped++
+				continue
+			case NAPolicyNaN:
+				if specialMissing {
+					return nil, fmt.Errorf("data: row %d has missing value in label/group/time column (cannot use na-policy=nan)", rNo+1)
+				}
+				missingCells += rowMissing
+			default:
+				return nil, fmt.Errorf("data: split encountered missing value; use na-policy=skip-row or na-policy=nan")
+			}
+		}
+		rows = append(rows, rec)
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("data: split input has 0 valid rows")
 	}
 
 	strategy := strings.ToLower(strings.TrimSpace(opts.Strategy))
@@ -352,18 +392,19 @@ func SplitDataset(opts SplitOptions) (*SplitReport, error) {
 		if timeIdx < 0 {
 			return nil, fmt.Errorf("data: time split requires --time-col")
 		}
+		keys := make([]splitTimeKey, len(rows))
+		for i := range rows {
+			tk, err := parseTimestampKey(rows[i][timeIdx])
+			if err != nil {
+				return nil, fmt.Errorf("data: row %d time col: %w", i+1, err)
+			}
+			keys[i] = tk
+		}
 		idx := makeRange(len(rows))
 		sort.SliceStable(idx, func(i, j int) bool {
-			sa := strings.TrimSpace(rows[idx[i]][timeIdx])
-			sb := strings.TrimSpace(rows[idx[j]][timeIdx])
-			fa, errA := strconv.ParseFloat(sa, 64)
-			fb, errB := strconv.ParseFloat(sb, 64)
-			if errA == nil && errB == nil {
-				return fa < fb
-			}
-			return sa < sb
+			return compareTimeKey(keys[idx[i]], keys[idx[j]]) < 0
 		})
-		subsets = splitIndexSlice(idx, ratios)
+		subsets = splitTimeNoTieTear(idx, keys, ratios)
 
 	default:
 		return nil, fmt.Errorf("data: unknown split strategy %q (want auto|random|stratified|group|time)", opts.Strategy)
@@ -399,6 +440,16 @@ func SplitDataset(opts SplitOptions) (*SplitReport, error) {
 		outHeader = filterRec(header)
 	}
 
+	labelMeans, maxDrift := computeSubsetLabelMeans(rows, subsets, labelIdx)
+	leakageOK, leakErr := verifySplitNoLeakage(strategy, rows, subsets, groupIdx, timeIdx)
+	if leakErr != nil {
+		return nil, leakErr
+	}
+
+	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
+		return nil, err
+	}
+
 	trainPath := filepath.Join(opts.OutDir, "train"+ext)
 	valPath := filepath.Join(opts.OutDir, "val"+ext)
 	if err := writeCSVSubset(trainPath, delim, outHeader, rows, subsets[0], filterRec); err != nil {
@@ -417,8 +468,6 @@ func SplitDataset(opts SplitOptions) (*SplitReport, error) {
 		testRows = len(subsets[2])
 	}
 
-	labelMeans, maxDrift := computeSubsetLabelMeans(rows, subsets, labelIdx)
-
 	rep := &SplitReport{
 		SchemaVersion: 1,
 		Data:          opts.DataPath,
@@ -430,7 +479,7 @@ func SplitDataset(opts SplitOptions) (*SplitReport, error) {
 		TotalRows:     len(rows),
 		SkippedRows:   skipped,
 		MissingCells:  missingCells,
-		LeakageOK:     true,
+		LeakageOK:     leakageOK,
 		TrainPath:     trainPath,
 		ValPath:       valPath,
 		TestPath:      testPath,
@@ -442,11 +491,7 @@ func SplitDataset(opts SplitOptions) (*SplitReport, error) {
 		LabelMeans:    labelMeans,
 		MaxLabelDrift: maxDrift,
 	}
-	repBytes, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(opts.OutDir, "split.json"), append(repBytes, '\n'), 0o644); err != nil {
+	if err := fsatomic.WriteJSONAtomic(filepath.Join(opts.OutDir, "split.json"), rep, 0o644); err != nil {
 		return nil, err
 	}
 	return rep, nil
@@ -582,12 +627,8 @@ func splitGroupKeys(groupKeys []string, buckets map[string][]int, totalRows int,
 }
 
 func writeCSVSubset(path string, delim rune, header []string, rows [][]string, indices []int, filter func([]string) []string) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	w := csv.NewWriter(f)
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
 	w.Comma = delim
 	if len(header) > 0 {
 		if err := w.Write(header); err != nil {
@@ -600,7 +641,198 @@ func writeCSVSubset(path string, delim rune, header []string, rows [][]string, i
 		}
 	}
 	w.Flush()
-	return w.Error()
+	if err := w.Error(); err != nil {
+		return err
+	}
+	return fsatomic.WriteFileAtomic(path, buf.Bytes(), 0o644)
+}
+
+type splitTimeKey struct {
+	isTime bool
+	tm     time.Time
+	isNum  bool
+	num    float64
+	raw    string
+}
+
+var splitTimeLayouts = []string{
+	time.RFC3339Nano,
+	time.RFC3339,
+	"2006-01-02 15:04:05.999999999",
+	"2006-01-02 15:04:05",
+	"2006-01-02T15:04:05",
+	"2006-01-02",
+	"2006/01/02 15:04:05",
+	"2006/01/02",
+}
+
+func parseTimestampKey(s string) (splitTimeKey, error) {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return splitTimeKey{}, fmt.Errorf("empty timestamp")
+	}
+	if f, err := strconv.ParseFloat(t, 64); err == nil {
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return splitTimeKey{}, fmt.Errorf("non-finite numeric timestamp %q", s)
+		}
+		return splitTimeKey{isNum: true, num: f}, nil
+	}
+	for _, layout := range splitTimeLayouts {
+		if tm, err := time.Parse(layout, t); err == nil {
+			return splitTimeKey{isTime: true, tm: tm.UTC()}, nil
+		}
+	}
+	return splitTimeKey{raw: t}, nil
+}
+
+func compareTimeKey(a, b splitTimeKey) int {
+	if a.isTime && b.isTime {
+		return a.tm.Compare(b.tm)
+	}
+	if a.isNum && b.isNum {
+		if a.num < b.num {
+			return -1
+		}
+		if a.num > b.num {
+			return 1
+		}
+		return 0
+	}
+	if a.isTime && b.isNum {
+		aNs := float64(a.tm.UnixNano())
+		if aNs < b.num {
+			return -1
+		}
+		if aNs > b.num {
+			return 1
+		}
+		return 0
+	}
+	if a.isNum && b.isTime {
+		bNs := float64(b.tm.UnixNano())
+		if a.num < bNs {
+			return -1
+		}
+		if a.num > bNs {
+			return 1
+		}
+		return 0
+	}
+	if a.raw < b.raw {
+		return -1
+	}
+	if a.raw > b.raw {
+		return 1
+	}
+	return 0
+}
+
+// splitTimeNoTieTear 按时间戳序列切分，并调整切分点以避免相等时间戳被撕裂在不同子集。
+func splitTimeNoTieTear(sortedIdx []int, keys []splitTimeKey, ratios []float64) [][]int {
+	n := len(sortedIdx)
+	k := len(ratios)
+	if n == 0 {
+		return make([][]int, k)
+	}
+	boundaries := make([]int, k+1)
+	boundaries[0] = 0
+	boundaries[k] = n
+	cumRatio := 0.0
+	for i := 0; i < k-1; i++ {
+		cumRatio += ratios[i]
+		target := int(math.Round(float64(n) * cumRatio))
+		if target <= boundaries[i] {
+			target = boundaries[i] + 1
+		}
+		if target > n-(k-1-i) {
+			target = n - (k - 1 - i)
+		}
+		// 若边界处存在相同时间戳，向右或向左吸附到一个不撕裂相等时间戳的位置
+		if target > boundaries[i] && target < n && compareTimeKey(keys[sortedIdx[target-1]], keys[sortedIdx[target]]) == 0 {
+			right := target
+			for right < n-(k-1-i) && compareTimeKey(keys[sortedIdx[right-1]], keys[sortedIdx[right]]) == 0 {
+				right++
+			}
+			left := target
+			for left > boundaries[i]+1 && compareTimeKey(keys[sortedIdx[left-1]], keys[sortedIdx[left]]) == 0 {
+				left--
+			}
+			if right < n && compareTimeKey(keys[sortedIdx[right-1]], keys[sortedIdx[right]]) != 0 {
+				target = right
+			} else if left > boundaries[i] && compareTimeKey(keys[sortedIdx[left-1]], keys[sortedIdx[left]]) != 0 {
+				target = left
+			}
+		}
+		if target > n {
+			target = n
+		}
+		boundaries[i+1] = target
+	}
+	out := make([][]int, k)
+	for i := 0; i < k; i++ {
+		out[i] = sortedIdx[boundaries[i]:boundaries[i+1]]
+	}
+	return out
+}
+
+func verifySplitNoLeakage(strategy string, rows [][]string, subsets [][]int, groupIdx, timeIdx int) (bool, error) {
+	seenRow := make(map[int]bool)
+	for _, sub := range subsets {
+		for _, r := range sub {
+			if seenRow[r] {
+				return false, fmt.Errorf("data: split leakage row %d duplicated across subsets", r)
+			}
+			seenRow[r] = true
+		}
+	}
+	if strategy == "group" && groupIdx >= 0 {
+		seenG := make(map[string]int)
+		for si, sub := range subsets {
+			for _, r := range sub {
+				gk := strings.TrimSpace(rows[r][groupIdx])
+				if prev, ok := seenG[gk]; ok && prev != si {
+					return false, nil
+				}
+				seenG[gk] = si
+			}
+		}
+	}
+	if strategy == "time" && timeIdx >= 0 {
+		for si := 0; si < len(subsets)-1; si++ {
+			if len(subsets[si]) == 0 || len(subsets[si+1]) == 0 {
+				continue
+			}
+			var maxCur splitTimeKey
+			hasCur := false
+			for _, r := range subsets[si] {
+				tk, err := parseTimestampKey(rows[r][timeIdx])
+				if err != nil {
+					continue
+				}
+				if !hasCur || compareTimeKey(tk, maxCur) > 0 {
+					maxCur = tk
+					hasCur = true
+				}
+			}
+			var minNext splitTimeKey
+			hasNext := false
+			for _, r := range subsets[si+1] {
+				tk, err := parseTimestampKey(rows[r][timeIdx])
+				if err != nil {
+					continue
+				}
+				if !hasNext || compareTimeKey(tk, minNext) < 0 {
+					minNext = tk
+					hasNext = true
+				}
+			}
+			if hasCur && hasNext && compareTimeKey(maxCur, minNext) >= 0 {
+				// 严格无泄漏要求前一分割的最大时间戳严格小于后一分割的最小时间戳
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }
 
 func splitLIBSVM(opts SplitOptions, ratios []float64) (*SplitReport, error) {
@@ -630,7 +862,7 @@ func splitLIBSVM(opts SplitOptions, ratios []float64) (*SplitReport, error) {
 			b.WriteString(lines[i])
 			b.WriteByte('\n')
 		}
-		return os.WriteFile(p, []byte(b.String()), 0o644)
+		return fsatomic.WriteFileAtomic(p, []byte(b.String()), 0o644)
 	}
 	trainPath := filepath.Join(opts.OutDir, "train.libsvm")
 	valPath := filepath.Join(opts.OutDir, "val.libsvm")
@@ -666,11 +898,7 @@ func splitLIBSVM(opts SplitOptions, ratios []float64) (*SplitReport, error) {
 		ValRows:       len(parts[1]),
 		TestRows:      testRows,
 	}
-	repBytes, err := json.MarshalIndent(rep, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(opts.OutDir, "split.json"), append(repBytes, '\n'), 0o644); err != nil {
+	if err := fsatomic.WriteJSONAtomic(filepath.Join(opts.OutDir, "split.json"), rep, 0o644); err != nil {
 		return nil, err
 	}
 	return rep, nil

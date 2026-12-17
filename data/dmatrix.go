@@ -75,10 +75,9 @@ func (d *Dense) Row(row int, buf []float64) error {
 		return fmt.Errorf("data: row %d out of range", row)
 	}
 	if cap(buf) < d.Cols {
-		buf = make([]float64, d.Cols)
-	} else {
-		buf = buf[:d.Cols]
+		return fmt.Errorf("data: row buffer cap %d < cols %d", cap(buf), d.Cols)
 	}
+	buf = buf[:d.Cols]
 	off := row * d.Cols
 	copy(buf, d.Data[off:off+d.Cols])
 	return nil
@@ -242,6 +241,34 @@ func (d *Dense) AlignToFeatures(expected []string) (*Dense, bool, error) {
 	cp.Cols = newCols
 	cp.FNames = append([]string(nil), expected...)
 	cp.FT = newFT
+	if len(d.CategoryMaps) > 0 {
+		newCats := make(map[string]map[string]float64, len(d.CategoryMaps))
+		for j, srcCol := range colOrder {
+			var srcMap map[string]float64
+			if srcCol < len(d.FNames) && d.FNames[srcCol] != "" {
+				srcMap = d.CategoryMaps[d.FNames[srcCol]]
+			}
+			if srcMap == nil {
+				srcMap = d.CategoryMaps[fmt.Sprintf("f%d", srcCol)]
+			}
+			if srcMap != nil {
+				cloned := make(map[string]float64, len(srcMap))
+				for k, v := range srcMap {
+					cloned[k] = v
+				}
+				key := strings.TrimSpace(expected[j])
+				if key == "" {
+					key = fmt.Sprintf("f%d", j)
+				}
+				newCats[key] = cloned
+			}
+		}
+		if len(newCats) > 0 {
+			cp.CategoryMaps = newCats
+		} else {
+			cp.CategoryMaps = nil
+		}
+	}
 	return &cp, true, nil
 }
 
@@ -257,7 +284,7 @@ func AlignMatrixToFeatures(dm Matrix, expected []string) (Matrix, bool, error) {
 		if m.Dense == nil {
 			return dm, false, nil
 		}
-		aligned, reordered, err := m.Dense.AlignToFeatures(expected)
+		aligned, reordered, err := m.AlignToFeatures(expected)
 		if err != nil {
 			return nil, false, err
 		}

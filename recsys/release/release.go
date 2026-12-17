@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 	"github.com/linkerlin/leaves/v2/recsys/contract"
 	"github.com/linkerlin/leaves/v2/recsys/eval"
 )
@@ -78,6 +79,19 @@ func (m *Machine) History() []Transition {
 	return append([]Transition(nil), m.history...)
 }
 
+func (m *Machine) validateTransitionTime(at time.Time) error {
+	if at.IsZero() {
+		return fmt.Errorf("release: %s: transition time must not be zero", m.ReleaseID)
+	}
+	if _, off := at.Zone(); off != 0 {
+		return fmt.Errorf("release: %s: transition time must be UTC", m.ReleaseID)
+	}
+	if len(m.history) > 0 && at.Before(m.history[len(m.history)-1].At) {
+		return fmt.Errorf("release: %s: non-monotonic transition time %s < %s", m.ReleaseID, at, m.history[len(m.history)-1].At)
+	}
+	return nil
+}
+
 func (m *Machine) transit(to State, at time.Time, reason string) {
 	m.history = append(m.history, Transition{
 		From: m.state, To: to, At: at, ReleaseID: m.ReleaseID, Reason: reason,
@@ -92,35 +106,39 @@ func (m *Machine) requireState(want State) error {
 	return nil
 }
 
+func cloneEvidence(ev *contract.ReleaseEvidence) *contract.ReleaseEvidence {
+	if ev == nil {
+		return nil
+	}
+	cp := *ev
+	if len(ev.Gates) > 0 {
+		cp.Gates = append([]contract.GateResult(nil), ev.Gates...)
+	}
+	if len(ev.OfflineMetrics) > 0 {
+		cp.OfflineMetrics = make(map[string]float64, len(ev.OfflineMetrics))
+		for k, v := range ev.OfflineMetrics {
+			cp.OfflineMetrics[k] = v
+		}
+	}
+	if len(ev.OnlineMetrics) > 0 {
+		cp.OnlineMetrics = make(map[string]float64, len(ev.OnlineMetrics))
+		for k, v := range ev.OnlineMetrics {
+			cp.OnlineMetrics[k] = v
+		}
+	}
+	return &cp
+}
+
 // ToCandidate 接受完整证据并晋级 candidate。
 // 校验：evidence 合法、三层门禁齐全且无 block、模型文件 hash 与记录一致。
 func (m *Machine) ToCandidate(ev contract.ReleaseEvidence, modelPath string, at time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.requireState(StateExploratory); err != nil {
-		return err
-	}
-	if ev.ReleaseID != m.ReleaseID {
-		return fmt.Errorf("release: evidence release_id %s != machine %s", ev.ReleaseID, m.ReleaseID)
-	}
 	if err := contract.ValidateEvidence(&ev); err != nil {
 		return err
 	}
-	// 三层门禁必须齐全（数据/候选排序/发牌）且无 block。
-	// 阈值缺失的 exploratory 结果不可能凑齐三层 → 天然阻断（RC-04）。
-	layers := map[string]bool{}
-	for _, g := range ev.Gates {
-		if g.Status == contract.StatusBlock {
-			return fmt.Errorf("release: gate %s/%s blocked: %s", g.Layer, g.Name, g.Reason)
-		}
-		layers[g.Layer] = true
+	if err := validateEvidenceGates(&ev); err != nil {
+		return err
 	}
-	for _, layer := range []string{eval.LayerData, eval.LayerCandidateRank, eval.LayerDeal} {
-		if !layers[layer] {
-			return fmt.Errorf("release: evidence missing gate layer %s (exploratory 结果不得进入 candidate)", layer)
-		}
-	}
-	// 模型 hash 与实际文件一致（RC-02：任一 hash 不匹配失败）。
+	// 模型 hash 与实际文件一致（RC-02：在锁外计算文件哈希避免持锁阻塞状态读取）。
 	got, err := contract.HashFile(modelPath)
 	if err != nil {
 		return err
@@ -128,7 +146,20 @@ func (m *Machine) ToCandidate(ev contract.ReleaseEvidence, modelPath string, at 
 	if got != ev.ModelSHA256 {
 		return fmt.Errorf("release: model hash mismatch: evidence %s got %s", ev.ModelSHA256, got)
 	}
-	m.evidence = &ev
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.requireState(StateExploratory); err != nil {
+		return err
+	}
+	if err := m.validateTransitionTime(at); err != nil {
+		return err
+	}
+	if ev.ReleaseID != m.ReleaseID {
+		return fmt.Errorf("release: evidence release_id %s != machine %s", ev.ReleaseID, m.ReleaseID)
+	}
+	m.evidence = cloneEvidence(&ev)
+	m.evidence.ApprovedBy = ""
 	m.transit(StateCandidate, at, "gates passed")
 	return nil
 }
@@ -140,6 +171,10 @@ func (m *Machine) Approve(approver string, at time.Time) error {
 	if err := m.requireState(StateCandidate); err != nil {
 		return err
 	}
+	if err := m.validateTransitionTime(at); err != nil {
+		return err
+	}
+	approver = strings.TrimSpace(approver)
 	if approver == "" {
 		return fmt.Errorf("release: %s: manual approval requires approver id", m.ReleaseID)
 	}
@@ -169,6 +204,9 @@ func (m *Machine) AutoApprove(policy AutoApprovePolicy, at time.Time) error {
 	if err := m.requireState(StateCandidate); err != nil {
 		return err
 	}
+	if err := m.validateTransitionTime(at); err != nil {
+		return err
+	}
 	if strings.TrimSpace(policy.Label) == "" {
 		return fmt.Errorf("release: %s: auto-approve requires policy Label", m.ReleaseID)
 	}
@@ -179,6 +217,10 @@ func (m *Machine) AutoApprove(policy AutoApprovePolicy, at time.Time) error {
 			nOK++
 		case contract.StatusWarn:
 			nWarn++
+		case contract.StatusBlock:
+			return fmt.Errorf("release: %s: auto-approve rejected: gate %s/%s blocked (%s)", m.ReleaseID, g.Layer, g.Name, g.Reason)
+		default:
+			return fmt.Errorf("release: %s: auto-approve rejected: unknown gate status %q", m.ReleaseID, g.Status)
 		}
 	}
 	if policy.RequireAllGatesPass && nWarn > 0 {
@@ -200,6 +242,9 @@ func (m *Machine) ConfirmPromoted(at time.Time) error {
 	if err := m.requireState(StateApproved); err != nil {
 		return err
 	}
+	if err := m.validateTransitionTime(at); err != nil {
+		return err
+	}
 	m.transit(StatePromoted, at, "external adapter confirmed")
 	return nil
 }
@@ -209,6 +254,9 @@ func (m *Machine) Observe(at time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.requireState(StatePromoted); err != nil {
+		return err
+	}
+	if err := m.validateTransitionTime(at); err != nil {
 		return err
 	}
 	if m.lastKnownGood == "" {
@@ -225,16 +273,22 @@ func (m *Machine) RequestRetrain(reason string, at time.Time) error {
 	if err := m.requireState(StateObserving); err != nil {
 		return err
 	}
+	if err := m.validateTransitionTime(at); err != nil {
+		return err
+	}
 	m.transit(StateRetrainRequested, at, reason)
 	return nil
 }
 
-// RequestRollback 观察期硬护栏失败 → 指向 last_known_good 的回滚请求。
+// RequestRollback 观察期或再训练请求期硬护栏失败 → 指向 last_known_good 的回滚请求。
 // 锚点必须存在且不等于当前 release（不可隐式漂移）。
 func (m *Machine) RequestRollback(reason string, at time.Time) (RollbackRequest, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.requireState(StateObserving); err != nil {
+	if m.state != StateObserving && m.state != StateRetrainRequested {
+		return RollbackRequest{}, fmt.Errorf("release: %s: transition from %s requires observing or retrain_requested", m.ReleaseID, m.state)
+	}
+	if err := m.validateTransitionTime(at); err != nil {
 		return RollbackRequest{}, err
 	}
 	if m.lastKnownGood == "" {
@@ -248,15 +302,20 @@ func (m *Machine) RequestRollback(reason string, at time.Time) (RollbackRequest,
 	return req, nil
 }
 
-// Retire 数据/特征/合规条件失效。
+// Retire 数据/特征/合规条件失效或下线。
 func (m *Machine) Retire(reason string, at time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.state == StateRollbackRequested || m.state == StateObserving || m.state == StatePromoted {
+	if err := m.validateTransitionTime(at); err != nil {
+		return err
+	}
+	switch m.state {
+	case StateCandidate, StateApproved, StatePromoted, StateObserving, StateRetrainRequested, StateRollbackRequested:
 		m.transit(StateRetired, at, reason)
 		return nil
+	default:
+		return fmt.Errorf("release: %s: retire not allowed from %s", m.ReleaseID, m.state)
 	}
-	return fmt.Errorf("release: %s: retire not allowed from %s", m.ReleaseID, m.state)
 }
 
 // SetLastKnownGood 显式设置回滚锚点（必须指向已完整记录的证据 ID，且非自身）。
@@ -264,10 +323,14 @@ func (m *Machine) Retire(reason string, at time.Time) error {
 func (m *Machine) SetLastKnownGood(releaseID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if releaseID == "" || releaseID == m.ReleaseID {
-		return fmt.Errorf("release: %s: last_known_good must reference another recorded evidence", m.ReleaseID)
+	if m.state == StateRollbackRequested || m.state == StateRetired {
+		return fmt.Errorf("release: %s: cannot modify last_known_good in state %s", m.ReleaseID, m.state)
 	}
-	m.lastKnownGood = releaseID
+	trimmed := strings.TrimSpace(releaseID)
+	if trimmed == "" || trimmed == m.ReleaseID || strings.ContainsAny(trimmed, " \t\r\n@") {
+		return fmt.Errorf("release: %s: last_known_good must reference another valid anonymized release id", m.ReleaseID)
+	}
+	m.lastKnownGood = trimmed
 	return nil
 }
 
@@ -275,11 +338,7 @@ func (m *Machine) SetLastKnownGood(releaseID string) error {
 func (m *Machine) Evidence() *contract.ReleaseEvidence {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.evidence == nil {
-		return nil
-	}
-	ev := *m.evidence
-	return &ev
+	return cloneEvidence(m.evidence)
 }
 
 // MachineState 机器可序列化状态（CLI/Agent 持久化与重构用；release_state.json）。
@@ -300,15 +359,12 @@ func (m *Machine) Export() MachineState {
 		State:         m.state,
 		LastKnownGood: m.lastKnownGood,
 		History:       append([]Transition(nil), m.history...),
-	}
-	if m.evidence != nil {
-		ev := *m.evidence
-		s.Evidence = &ev
+		Evidence:      cloneEvidence(m.evidence),
 	}
 	return s
 }
 
-// FromState 从持久化状态重构机器（轻校验：已知状态、证据齐全、历史尾部一致）。
+// FromState 从持久化状态重构机器并执行全链路与证据不变量校验。
 func FromState(s MachineState) (*Machine, error) {
 	if s.ReleaseID == "" {
 		return nil, fmt.Errorf("release: state release_id is empty")
@@ -319,17 +375,68 @@ func FromState(s MachineState) (*Machine, error) {
 	default:
 		return nil, fmt.Errorf("release: state %q unknown", s.State)
 	}
-	if s.State != StateExploratory && s.Evidence == nil {
-		return nil, fmt.Errorf("release: state %s requires evidence", s.State)
-	}
-	if s.Evidence != nil {
+	if s.State != StateExploratory {
+		if s.Evidence == nil {
+			return nil, fmt.Errorf("release: state %s requires evidence", s.State)
+		}
+		if s.Evidence.ReleaseID != s.ReleaseID {
+			return nil, fmt.Errorf("release: evidence release_id %s != state %s", s.Evidence.ReleaseID, s.ReleaseID)
+		}
+		if err := contract.ValidateEvidence(s.Evidence); err != nil {
+			return nil, err
+		}
+		if err := validateEvidenceGates(s.Evidence); err != nil {
+			return nil, err
+		}
+		if stateRequiresApproval(s.State, s.History) && strings.TrimSpace(s.Evidence.ApprovedBy) == "" {
+			return nil, fmt.Errorf("release: state %s requires approved_by", s.State)
+		}
+		if len(s.History) == 0 {
+			return nil, fmt.Errorf("release: state %s requires transition history", s.State)
+		}
+	} else if s.Evidence != nil {
 		if err := contract.ValidateEvidence(s.Evidence); err != nil {
 			return nil, err
 		}
 	}
-	if n := len(s.History); n > 0 && s.History[n-1].To != s.State {
-		return nil, fmt.Errorf("release: history tail %s != state %s", s.History[n-1].To, s.State)
+
+	if len(s.History) > 0 {
+		if s.History[0].From != StateExploratory {
+			return nil, fmt.Errorf("release: history must start from %s, got %s", StateExploratory, s.History[0].From)
+		}
+		for i, tr := range s.History {
+			if tr.ReleaseID != "" && tr.ReleaseID != s.ReleaseID {
+				return nil, fmt.Errorf("release: history[%d] release_id %s != state %s", i, tr.ReleaseID, s.ReleaseID)
+			}
+			if !isValidTransition(tr.From, tr.To) {
+				return nil, fmt.Errorf("release: history[%d] illegal transition %s -> %s", i, tr.From, tr.To)
+			}
+			if tr.At.IsZero() {
+				return nil, fmt.Errorf("release: history[%d] timestamp must not be zero", i)
+			}
+			if _, off := tr.At.Zone(); off != 0 {
+				return nil, fmt.Errorf("release: history[%d] timestamp must be UTC", i)
+			}
+			if i > 0 {
+				if s.History[i-1].To != tr.From {
+					return nil, fmt.Errorf("release: history[%d] discontinuity %s -> %s", i, s.History[i-1].To, tr.From)
+				}
+				if tr.At.Before(s.History[i-1].At) {
+					return nil, fmt.Errorf("release: history[%d] non-monotonic timestamp %s < %s", i, tr.At, s.History[i-1].At)
+				}
+			}
+		}
+		if s.History[len(s.History)-1].To != s.State {
+			return nil, fmt.Errorf("release: history tail %s != state %s", s.History[len(s.History)-1].To, s.State)
+		}
 	}
+
+	if s.State == StateRollbackRequested {
+		if s.LastKnownGood == "" || s.LastKnownGood == s.ReleaseID {
+			return nil, fmt.Errorf("release: state %s requires valid external last_known_good", s.State)
+		}
+	}
+
 	m := &Machine{
 		ReleaseID:     s.ReleaseID,
 		state:         s.State,
@@ -337,10 +444,66 @@ func FromState(s MachineState) (*Machine, error) {
 		history:       append([]Transition(nil), s.History...),
 	}
 	if s.Evidence != nil {
-		ev := *s.Evidence
-		m.evidence = &ev
+		m.evidence = cloneEvidence(s.Evidence)
 	}
 	return m, nil
+}
+
+func validateEvidenceGates(ev *contract.ReleaseEvidence) error {
+	layers := map[string]bool{}
+	for _, g := range ev.Gates {
+		switch g.Status {
+		case contract.StatusOK, contract.StatusWarn:
+			layers[g.Layer] = true
+		case contract.StatusBlock:
+			return fmt.Errorf("release: gate %s/%s blocked: %s", g.Layer, g.Name, g.Reason)
+		default:
+			return fmt.Errorf("release: gate %s/%s has unknown status %q", g.Layer, g.Name, g.Status)
+		}
+	}
+	for _, layer := range []string{eval.LayerData, eval.LayerCandidateRank, eval.LayerDeal} {
+		if !layers[layer] {
+			return fmt.Errorf("release: evidence missing gate layer %s", layer)
+		}
+	}
+	return nil
+}
+
+func stateRequiresApproval(st State, history []Transition) bool {
+	switch st {
+	case StateApproved, StatePromoted, StateObserving, StateRetrainRequested, StateRollbackRequested:
+		return true
+	case StateRetired:
+		for _, tr := range history {
+			if tr.To == StateApproved || tr.From == StateApproved || tr.To == StatePromoted {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func isValidTransition(from, to State) bool {
+	switch from {
+	case StateExploratory:
+		return to == StateCandidate
+	case StateCandidate:
+		return to == StateApproved || to == StateRetired
+	case StateApproved:
+		return to == StatePromoted || to == StateRetired
+	case StatePromoted:
+		return to == StateObserving || to == StateRetired
+	case StateObserving:
+		return to == StateRetrainRequested || to == StateRollbackRequested || to == StateRetired
+	case StateRetrainRequested:
+		return to == StateRollbackRequested || to == StateRetired
+	case StateRollbackRequested:
+		return to == StateRetired
+	default:
+		return false
+	}
 }
 
 // PromoteRequest / RollbackRequest：adapter-neutral desired-state 请求。
@@ -396,8 +559,30 @@ func (f *FakeAdapter) Rollback(_ context.Context, req RollbackRequest) error {
 	return nil
 }
 
-// WriteRunStatus 追加写 run_status.jsonl（每次变迁一条机器可读事件）。
+// WriteRunStatus 校验转换一致与单调时间后，追加写 run_status.jsonl（每次变迁一条机器可读事件）。
 func WriteRunStatus(path string, ts []Transition) error {
+	for i, tr := range ts {
+		if tr.From == "" || tr.To == "" || tr.ReleaseID == "" {
+			return fmt.Errorf("release: run_status[%d] missing from/to/release_id", i)
+		}
+		if !isValidTransition(tr.From, tr.To) {
+			return fmt.Errorf("release: run_status[%d] invalid transition %s -> %s", i, tr.From, tr.To)
+		}
+		if tr.At.IsZero() {
+			return fmt.Errorf("release: run_status[%d] zero timestamp", i)
+		}
+		if _, off := tr.At.Zone(); off != 0 {
+			return fmt.Errorf("release: run_status[%d] non-UTC timestamp", i)
+		}
+		if i > 0 {
+			if ts[i-1].To != tr.From {
+				return fmt.Errorf("release: run_status[%d] discontinuity %s -> %s", i, ts[i-1].To, tr.From)
+			}
+			if tr.At.Before(ts[i-1].At) {
+				return fmt.Errorf("release: run_status[%d] non-monotonic timestamp", i)
+			}
+		}
+	}
 	return contract.WriteJSONL(path, ts)
 }
 
@@ -406,14 +591,31 @@ func ReadRunStatus(path string) ([]Transition, error) {
 	return contract.ReadJSONL[Transition](path)
 }
 
-// WriteEvidence 写 release_evidence.json。
+// WriteEvidence 写 release_evidence.json（原子写）。
 func WriteEvidence(path string, ev *contract.ReleaseEvidence) error {
-	b, err := json.MarshalIndent(ev, "", "  ")
-	if err != nil {
-		return fmt.Errorf("release: marshal evidence: %w", err)
-	}
-	if err := os.WriteFile(path, b, 0o644); err != nil {
+	if err := fsatomic.WriteJSONAtomic(path, ev, 0o644); err != nil {
 		return fmt.Errorf("release: write %s: %w", path, err)
 	}
 	return nil
+}
+
+// WriteMachineState 原子持久化发布状态机快照（release_state.json）。
+func WriteMachineState(path string, st MachineState) error {
+	if err := fsatomic.WriteJSONAtomic(path, st, 0o644); err != nil {
+		return fmt.Errorf("release: write state %s: %w", path, err)
+	}
+	return nil
+}
+
+// ReadMachineState 读回并通过 FromState 验证发布状态机快照。
+func ReadMachineState(path string) (*Machine, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("release: read state %s: %w", path, err)
+	}
+	var st MachineState
+	if err := json.Unmarshal(b, &st); err != nil {
+		return nil, fmt.Errorf("release: parse state %s: %w", path, err)
+	}
+	return FromState(st)
 }

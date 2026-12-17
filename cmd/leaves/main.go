@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"runtime/debug"
@@ -96,11 +97,14 @@ func main() {
 		os.Exit(writeError(err))
 	}
 	if err != nil {
+		if errors.Is(err, errHelp) {
+			return
+		}
 		os.Exit(writeError(err))
 	}
 }
 
-// cliVersionLabel 供 manifest.leaves_cli：tag 或 "(devel)+<短commit>"。
+// cliVersionLabel 供 manifest.leaves_cli：优先用注入 Version/Commit，否则取 BuildInfo。
 func cliVersionLabel() string {
 	doc := buildVersionDoc()
 	v, _ := doc["version"].(string)
@@ -110,19 +114,35 @@ func cliVersionLabel() string {
 	return v
 }
 
-// buildVersionDoc 从 go build 信息取真实版本：
-//   - go install pkg@vX.Y.Z → Main.Version = "vX.Y.Z"
-//   - 仓库内 go build/run → "(devel)" + vcs.revision
+// Version / Commit / BuildDate 可在构建时通过 -ldflags "-X main.Version=... -X main.Commit=... -X main.BuildDate=..." 注入。
+var (
+	Version   = ""
+	Commit    = ""
+	BuildDate = ""
+)
+
+// buildVersionDoc 从构建信息与 ldflags 取真实版本。
 func buildVersionDoc() map[string]any {
 	doc := map[string]any{"go": "?", "version": "unknown"}
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		doc["go"] = bi.GoVersion
-		doc["version"] = bi.Main.Version
+		if bi.Main.Version != "" {
+			doc["version"] = bi.Main.Version
+		}
 		for _, s := range bi.Settings {
 			if s.Key == "vcs.revision" && s.Value != "" {
 				doc["commit"] = s.Value
 			}
 		}
+	}
+	if Version != "" {
+		doc["version"] = Version
+	}
+	if Commit != "" {
+		doc["commit"] = Commit
+	}
+	if BuildDate != "" {
+		doc["build_date"] = BuildDate
 	}
 	return doc
 }

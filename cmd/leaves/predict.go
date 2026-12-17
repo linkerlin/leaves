@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/csv"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -8,55 +10,94 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/linkerlin/leaves/v2/data"
+	"github.com/linkerlin/leaves/v2/internal/artifact"
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 	"github.com/linkerlin/leaves/v2/predict"
 )
 
-func cmdPredict(args []string) error {
+type predictFlags struct {
+	modelPath   *string
+	dataPath    *string
+	out         *string
+	metricsPath *string
+	objective   *string
+	format      *string
+	outputKind  *string
+	idCol       *string
+	labelCol    *string
+	dropCols    *string
+	naPolicy    *string
+	autoEncode  *bool
+	threshold   *float64
+}
+
+func newPredictFlags() (*flag.FlagSet, *predictFlags) {
 	fs := flag.NewFlagSet("predict", flag.ContinueOnError)
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "用法: leaves predict --model PATH --data PATH --out PATH [flags]")
 	}
-	modelPath := fs.String("model", "", "模型路径（必需）")
-	dataPath := fs.String("data", "", "数据路径（必需）")
-	out := fs.String("out", "", "输出路径（必需）")
-	metricsPath := fs.String("metrics", "", "可选输出模型推理统计摘要 JSON 路径（WP-45）")
-	objective := fs.String("objective", "", "目标函数；空=从模型推断")
-	format := fs.String("format", "jsonl", "jsonl|csv（默认 jsonl；csv 出单 prediction 列）")
-	outputKind := fs.String("output", "value", "预测输出类型：value（默认）| margin | leaf | contrib（WP-27）")
-	idCol := fs.String("id-col", "", "样本 ID 列名或 0-based 索引（跳过特征并在输出中透传 id，WP-27）")
-	labelCol := fs.String("label-col", "", "显式指定标签列名或 0-based 索引（预测时自动跳过，WP-22）")
-	dropCols := fs.String("drop-cols", "", "逗号分隔需丢弃的列名或索引")
-	naPolicy := fs.String("na-policy", "error", "缺失值策略：error|skip-row|nan")
-	autoEncode := fs.Bool("auto-encode", false, "将非数值字符串特征列自动按字典序编码（默认优先复用模型内 category_maps）")
-	threshold := fs.Float64("threshold", 0.5, "二分类（binary:logistic）分类阈值（默认 0.5；输出 predicted_label，WP-32）")
-	if err := fs.Parse(args); err != nil {
+	f := &predictFlags{
+		modelPath:   fs.String("model", "", "模型路径（必需）"),
+		dataPath:    fs.String("data", "", "数据路径（必需）"),
+		out:         fs.String("out", "", "输出路径（必需）"),
+		metricsPath: fs.String("metrics", "", "可选输出模型推理统计摘要 JSON 路径（WP-45）"),
+		objective:   fs.String("objective", "", "目标函数；空=从模型推断"),
+		format:      fs.String("format", "jsonl", "jsonl|csv（默认 jsonl；csv 出单 prediction 列）"),
+		outputKind:  fs.String("output", "value", "预测输出类型：value（默认）| margin | leaf | contrib（WP-27）"),
+		idCol:       fs.String("id-col", "", "样本 ID 列名或 0-based 索引（跳过特征并在输出中透传 id，WP-27）"),
+		labelCol:    fs.String("label-col", "", "显式指定标签列名或 0-based 索引（预测时自动跳过，WP-22）"),
+		dropCols:    fs.String("drop-cols", "", "逗号分隔需丢弃的列名或索引"),
+		naPolicy:    fs.String("na-policy", "error", "缺失值策略：error|skip-row|nan"),
+		autoEncode:  fs.Bool("auto-encode", false, "将非数值字符串特征列自动按字典序编码（默认优先复用模型内 category_maps）"),
+		threshold:   fs.Float64("threshold", 0.5, "二分类（binary:logistic）分类阈值（默认 0.5；输出 predicted_label，WP-32）"),
+	}
+	return fs, f
+}
+
+func cmdPredict(args []string) error {
+	fs, f := newPredictFlags()
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if *modelPath == "" || *dataPath == "" || *out == "" {
+	if *f.modelPath == "" || *f.dataPath == "" || *f.out == "" {
 		return errUsage("--model/--data/--out 必需")
 	}
+	fmtMode := strings.ToLower(strings.TrimSpace(*f.format))
+	if fmtMode == "" {
+		fmtMode = "jsonl"
+	}
+	switch fmtMode {
+	case "jsonl", "csv":
+	default:
+		return errUsage(fmt.Sprintf("未知 --format %q（支持 jsonl|csv）", *f.format))
+	}
+	*f.format = fmtMode
+	thresholdExplicit := false
+	fs.Visit(func(fl *flag.Flag) {
+		if fl.Name == "threshold" {
+			thresholdExplicit = true
+		}
+	})
 
 	t0 := time.Now()
-	obj := *objective
-	if obj == "" {
-		if _, irObj, _, _, err := loadModelIRWithQuant(*modelPath); err == nil {
-			obj = irObj
-		}
-	}
-
-	m, err := loadEnsemble(*modelPath)
+	loaded, err := artifact.LoadModel(*f.modelPath, true)
 	if err != nil {
 		return fmt.Errorf("load model: %w", err)
 	}
-	defer m.Close()
+	defer loaded.Close()
 
-	catMaps := loadModelCategoryMaps(*modelPath)
-	expectedFeats := loadModelFeatureNames(*modelPath)
-	dm, err := loadMatrixFull(*dataPath, *naPolicy, 0, *labelCol, *dropCols, *idCol, "", *autoEncode, catMaps, expectedFeats)
+	obj := *f.objective
+	if obj == "" {
+		obj = loaded.Objective
+	}
+	m := loaded.Ensemble
+
+	dm, err := loadMatrixFull(*f.dataPath, *f.naPolicy, 0, *f.labelCol, *f.dropCols, *f.idCol, "", *f.autoEncode, loaded.CategoryMaps, loaded.FeatureNames)
 	if err != nil {
 		return err
 	}
@@ -75,32 +116,25 @@ func cmdPredict(args []string) error {
 		idName = "id"
 	}
 
-	_ = os.MkdirAll(filepath.Dir(*out), 0o755)
-	f, err := os.Create(*out)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
 	n := dm.NumRow()
 	cols := dm.NumCol()
-	outMode := strings.ToLower(strings.TrimSpace(*outputKind))
+	outMode := strings.ToLower(strings.TrimSpace(*f.outputKind))
 	if outMode == "" {
 		outMode = "value"
 	}
 
 	writePredictMetrics := func(extra map[string]any) error {
-		if strings.TrimSpace(*metricsPath) == "" {
+		if strings.TrimSpace(*f.metricsPath) == "" {
 			return nil
 		}
 		summary := map[string]any{
 			"schema_version": metricsSchemaVersion,
-			"model":          *modelPath,
-			"data":           *dataPath,
-			"out":            *out,
+			"model":          *f.modelPath,
+			"data":           *f.dataPath,
+			"out":            *f.out,
 			"objective":      obj,
 			"output_kind":    outMode,
-			"format":         *format,
+			"format":         *f.format,
 			"n_rows":         n,
 			"n_features":     cols,
 			"elapsed_ms":     time.Since(t0).Milliseconds(),
@@ -108,8 +142,10 @@ func cmdPredict(args []string) error {
 		for k, v := range extra {
 			summary[k] = v
 		}
-		return writeJSON(*metricsPath, summary)
+		return writeJSON(*f.metricsPath, summary)
 	}
+
+	var outBuf bytes.Buffer
 
 	switch outMode {
 	case "leaf", "leaves":
@@ -128,25 +164,28 @@ func cmdPredict(args []string) error {
 		if err := m.PredictWithRequest(req, leafOut); err != nil {
 			return fmt.Errorf("predict leaf: %w", err)
 		}
-		if *format == "csv" {
-			if err := writeCSVMatrix(f, "leaf", n, nTrees, leafOut, idName, idVals, true); err != nil {
+		if *f.format == "csv" {
+			if err := writeCSVMatrix(&outBuf, "leaf", n, nTrees, leafOut, idName, idVals, true); err != nil {
 				return err
 			}
-			return writePredictMetrics(map[string]any{"n_trees": nTrees})
+		} else {
+			enc := json.NewEncoder(&outBuf)
+			for i := 0; i < n; i++ {
+				leaves := make([]int, nTrees)
+				for t := 0; t < nTrees; t++ {
+					leaves[t] = int(leafOut[i*nTrees+t])
+				}
+				rec := map[string]any{"row": i, "leaves": leaves}
+				if i < len(idVals) {
+					rec["id"] = idVals[i]
+				}
+				if err := enc.Encode(rec); err != nil {
+					return err
+				}
+			}
 		}
-		enc := json.NewEncoder(f)
-		for i := 0; i < n; i++ {
-			leaves := make([]int, nTrees)
-			for t := 0; t < nTrees; t++ {
-				leaves[t] = int(leafOut[i*nTrees+t])
-			}
-			rec := map[string]any{"row": i, "leaves": leaves}
-			if i < len(idVals) {
-				rec["id"] = idVals[i]
-			}
-			if err := enc.Encode(rec); err != nil {
-				return err
-			}
+		if err := writePredictOutput(*f.out, outBuf.Bytes()); err != nil {
+			return err
 		}
 		return writePredictMetrics(map[string]any{"n_trees": nTrees})
 
@@ -164,39 +203,42 @@ func cmdPredict(args []string) error {
 		if err := m.PredictWithRequest(req, contribOut); err != nil {
 			return fmt.Errorf("predict contrib: %w", err)
 		}
-		if *format == "csv" {
-			if err := writeCSVMatrix(f, "contrib", n, stride, contribOut, idName, idVals, false); err != nil {
+		if *f.format == "csv" {
+			if err := writeCSVMatrix(&outBuf, "contrib", n, stride, contribOut, idName, idVals, false); err != nil {
 				return err
 			}
-			return writePredictMetrics(map[string]any{"stride": stride})
+		} else {
+			enc := json.NewEncoder(&outBuf)
+			for i := 0; i < n; i++ {
+				row := contribOut[i*stride : (i+1)*stride]
+				rec := map[string]any{"row": i}
+				if i < len(idVals) {
+					rec["id"] = idVals[i]
+				}
+				if nGroups == 1 {
+					c := make([]float64, cols)
+					copy(c, row[:cols])
+					rec["contributions"] = c
+					rec["bias"] = row[cols]
+				} else {
+					all := make([]float64, stride)
+					copy(all, row)
+					rec["contributions"] = all
+				}
+				if err := enc.Encode(rec); err != nil {
+					return err
+				}
+			}
 		}
-		enc := json.NewEncoder(f)
-		for i := 0; i < n; i++ {
-			row := contribOut[i*stride : (i+1)*stride]
-			rec := map[string]any{"row": i}
-			if i < len(idVals) {
-				rec["id"] = idVals[i]
-			}
-			if nGroups == 1 {
-				c := make([]float64, cols)
-				copy(c, row[:cols])
-				rec["contributions"] = c
-				rec["bias"] = row[cols]
-			} else {
-				all := make([]float64, stride)
-				copy(all, row)
-				rec["contributions"] = all
-			}
-			if err := enc.Encode(rec); err != nil {
-				return err
-			}
+		if err := writePredictOutput(*f.out, outBuf.Bytes()); err != nil {
+			return err
 		}
 		return writePredictMetrics(map[string]any{"stride": stride})
 
 	case "value", "margin":
 		// 继续下方标准 margin / value 输出
 	default:
-		return errUsage(fmt.Sprintf("未知 --output %q（支持 value|margin|leaf|contrib）", *outputKind))
+		return errUsage(fmt.Sprintf("未知 --output %q（支持 value|margin|leaf|contrib）", *f.outputKind))
 	}
 
 	nc := m.NOutputGroups()
@@ -209,7 +251,6 @@ func cmdPredict(args []string) error {
 	}
 
 	multiClass := isMulticlassObjective(obj) && outMode != "margin"
-	// 对单输出模型计算变换后的 prediction 值及统计摘要（WP-45）
 	var transformed []float64
 	extraStats := map[string]any{}
 	if nc == 1 {
@@ -228,7 +269,7 @@ func cmdPredict(args []string) error {
 				predMax = v
 			}
 			predSum += v
-			if obj == "binary:logistic" && outMode != "margin" && v >= *threshold {
+			if obj == "binary:logistic" && outMode != "margin" && v >= *f.threshold {
 				posCount++
 			}
 		}
@@ -244,7 +285,7 @@ func cmdPredict(args []string) error {
 			extraStats["pred_mean"] = round4(predMean)
 			extraStats["pred_std"] = round4(math.Sqrt(sqDiff / float64(n)))
 			if obj == "binary:logistic" && outMode != "margin" {
-				extraStats["threshold"] = *threshold
+				extraStats["threshold"] = *f.threshold
 				extraStats["positive_count"] = posCount
 				extraStats["positive_rate"] = round4(float64(posCount) / float64(n))
 			}
@@ -258,56 +299,69 @@ func cmdPredict(args []string) error {
 		extraStats["class_counts"] = classCounts
 	}
 
-	if *format == "csv" {
+	if *f.format == "csv" {
 		csvPreds := preds
 		if nc == 1 && len(transformed) == n {
 			csvPreds = transformed
 		}
-		if err := writeCSVDenseObjWithID(f, nc, n, csvPreds, multiClass, idName, idVals); err != nil {
+		emitBinLabel := obj == "binary:logistic" && outMode != "margin" && nc == 1 && thresholdExplicit
+		if err := writeCSVDenseObjWithID(&outBuf, nc, n, csvPreds, multiClass, emitBinLabel, *f.threshold, idName, idVals); err != nil {
 			return err
 		}
-		return writePredictMetrics(extraStats)
+	} else {
+		enc := json.NewEncoder(&outBuf)
+		for i := 0; i < n; i++ {
+			row := preds[i*nc : (i+1)*nc]
+			rec := map[string]any{"row": i}
+			if i < len(idVals) {
+				rec["id"] = idVals[i]
+			}
+			if nc == 1 {
+				rec["margin"] = row[0]
+				if outMode != "margin" {
+					val := transformed[i]
+					rec["prediction"] = val
+					if obj == "binary:logistic" {
+						rec["probability"] = val
+						predLabel := 0
+						if val >= *f.threshold {
+							predLabel = 1
+						}
+						rec["predicted_label"] = predLabel
+					}
+				}
+			} else if multiClass {
+				rec["class"] = argmax(row)
+				rec["probabilities"] = softmaxRows(row, nc)
+			} else {
+				margins := make([]float64, nc)
+				copy(margins, row)
+				rec["margins"] = margins
+				rec["predictions"] = margins
+			}
+			if err := enc.Encode(rec); err != nil {
+				return err
+			}
+		}
 	}
 
-	enc := json.NewEncoder(f)
-	for i := 0; i < n; i++ {
-		row := preds[i*nc : (i+1)*nc]
-		rec := map[string]any{"row": i}
-		if i < len(idVals) {
-			rec["id"] = idVals[i]
-		}
-		if nc == 1 {
-			rec["margin"] = row[0]
-			if outMode != "margin" {
-				val := transformed[i]
-				rec["prediction"] = val
-				if obj == "binary:logistic" {
-					rec["probability"] = val
-					predLabel := 0
-					if val >= *threshold {
-						predLabel = 1
-					}
-					rec["predicted_label"] = predLabel
-				}
-			}
-		} else if multiClass {
-			rec["class"] = argmax(row)
-			rec["probabilities"] = softmaxRows(row, nc)
-		} else {
-			margins := make([]float64, nc)
-			copy(margins, row)
-			rec["margins"] = margins
-			rec["predictions"] = margins
-		}
-		if err := enc.Encode(rec); err != nil {
-			return err
-		}
+	if err := writePredictOutput(*f.out, outBuf.Bytes()); err != nil {
+		return err
 	}
 	return writePredictMetrics(extraStats)
 }
 
-func isMulticlassObjective(obj string) bool {
-	return obj == "multi:softmax" || obj == "multi:softprob"
+func writePredictOutput(outPath string, data []byte) error {
+	if outPath == "-" {
+		_, err := os.Stdout.Write(data)
+		return err
+	}
+	if dir := filepath.Dir(outPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	return fsatomic.WriteFileAtomic(outPath, data, 0o644)
 }
 
 func isLogLinkObjective(obj string) bool {
@@ -332,81 +386,126 @@ func applyObjectiveLink(margin float64, obj, outMode string) float64 {
 	return margin
 }
 
-func writeCSVDenseObjWithID(w io.Writer, numOut, n int, preds []float64, multiClass bool, idName string, idVals []string) error {
+func writeCSVDenseObjWithID(w io.Writer, numOut, n int, preds []float64, multiClass, binaryLabel bool, threshold float64, idName string, idVals []string) error {
+	cw := csv.NewWriter(w)
 	hasID := len(idVals) == n
-	idPrefix := func(i int) string {
-		if !hasID {
-			return ""
-		}
-		return idVals[i] + ","
-	}
-	headerPrefix := ""
-	if hasID {
-		headerPrefix = idName + ","
-	}
+
 	if numOut > 1 && multiClass {
-		fmt.Fprintln(w, headerPrefix+"prediction")
-		for i := 0; i < n; i++ {
-			fmt.Fprintf(w, "%s%d\n", idPrefix(i), argmax(preds[i*numOut:(i+1)*numOut]))
+		hdr := make([]string, 0, 2)
+		if hasID {
+			hdr = append(hdr, idName)
 		}
-		return nil
+		hdr = append(hdr, "prediction")
+		if err := cw.Write(hdr); err != nil {
+			return err
+		}
+		row := make([]string, 0, 2)
+		for i := 0; i < n; i++ {
+			row = row[:0]
+			if hasID {
+				row = append(row, idVals[i])
+			}
+			row = append(row, strconv.Itoa(argmax(preds[i*numOut:(i+1)*numOut])))
+			if err := cw.Write(row); err != nil {
+				return err
+			}
+		}
+		cw.Flush()
+		return cw.Error()
 	}
+
 	if numOut > 1 {
-		fmt.Fprint(w, headerPrefix)
+		hdr := make([]string, 0, numOut+1)
+		if hasID {
+			hdr = append(hdr, idName)
+		}
 		for k := 0; k < numOut; k++ {
-			if k > 0 {
-				fmt.Fprint(w, ",")
-			}
-			fmt.Fprintf(w, "pred_%d", k)
+			hdr = append(hdr, fmt.Sprintf("pred_%d", k))
 		}
-		fmt.Fprintln(w)
+		if err := cw.Write(hdr); err != nil {
+			return err
+		}
+		row := make([]string, 0, numOut+1)
 		for i := 0; i < n; i++ {
-			fmt.Fprint(w, idPrefix(i))
-			for k := 0; k < numOut; k++ {
-				if k > 0 {
-					fmt.Fprint(w, ",")
-				}
-				fmt.Fprintf(w, "%g", preds[i*numOut+k])
+			row = row[:0]
+			if hasID {
+				row = append(row, idVals[i])
 			}
-			fmt.Fprintln(w)
+			for k := 0; k < numOut; k++ {
+				row = append(row, strconv.FormatFloat(preds[i*numOut+k], 'g', -1, 64))
+			}
+			if err := cw.Write(row); err != nil {
+				return err
+			}
 		}
-		return nil
+		cw.Flush()
+		return cw.Error()
 	}
-	fmt.Fprintln(w, headerPrefix+"prediction")
+
+	hdr := make([]string, 0, 3)
+	if hasID {
+		hdr = append(hdr, idName)
+	}
+	hdr = append(hdr, "prediction")
+	if binaryLabel {
+		hdr = append(hdr, "predicted_label")
+	}
+	if err := cw.Write(hdr); err != nil {
+		return err
+	}
+	row := make([]string, 0, 3)
 	for i := 0; i < n; i++ {
-		fmt.Fprintf(w, "%s%g\n", idPrefix(i), preds[i])
+		row = row[:0]
+		if hasID {
+			row = append(row, idVals[i])
+		}
+		row = append(row, strconv.FormatFloat(preds[i], 'g', -1, 64))
+		if binaryLabel {
+			lbl := "0"
+			if preds[i] >= threshold {
+				lbl = "1"
+			}
+			row = append(row, lbl)
+		}
+		if err := cw.Write(row); err != nil {
+			return err
+		}
 	}
-	return nil
+	cw.Flush()
+	return cw.Error()
 }
 
 func writeCSVMatrix(w io.Writer, colPrefix string, n, stride int, vals []float64, idName string, idVals []string, asInt bool) error {
+	cw := csv.NewWriter(w)
 	hasID := len(idVals) == n
+	hdr := make([]string, 0, stride+1)
 	if hasID {
-		fmt.Fprint(w, idName+",")
+		hdr = append(hdr, idName)
 	}
 	for k := 0; k < stride; k++ {
-		if k > 0 {
-			fmt.Fprint(w, ",")
-		}
-		fmt.Fprintf(w, "%s_%d", colPrefix, k)
+		hdr = append(hdr, fmt.Sprintf("%s_%d", colPrefix, k))
 	}
-	fmt.Fprintln(w)
+	if err := cw.Write(hdr); err != nil {
+		return err
+	}
+	row := make([]string, 0, stride+1)
 	for i := 0; i < n; i++ {
+		row = row[:0]
 		if hasID {
-			fmt.Fprintf(w, "%s,", idVals[i])
+			row = append(row, idVals[i])
 		}
 		for k := 0; k < stride; k++ {
-			if k > 0 {
-				fmt.Fprint(w, ",")
-			}
 			v := vals[i*stride+k]
 			if asInt {
-				fmt.Fprintf(w, "%d", int(v))
+				row = append(row, strconv.Itoa(int(v)))
 			} else {
-				fmt.Fprintf(w, "%g", v)
+				row = append(row, strconv.FormatFloat(v, 'g', -1, 64))
 			}
 		}
-		fmt.Fprintln(w)
+		if err := cw.Write(row); err != nil {
+			return err
+		}
 	}
-	return nil
+	cw.Flush()
+	return cw.Error()
 }

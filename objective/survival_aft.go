@@ -61,40 +61,71 @@ func aftGradHessInterval(preds, weights []float64, intervals []data.AFTInterval,
 }
 
 func aftIntervalGradHess(pred, w float64, iv data.AFTInterval) (float64, float64) {
-	mu := math.Exp(pred)
+	if w <= 0 || math.IsNaN(w) || math.IsInf(w, 0) {
+		return 0, 0
+	}
+	if math.IsNaN(pred) || math.IsInf(pred, 0) {
+		pred = 0
+	}
+	mu := math.Exp(clampExpArg(pred))
 	L, U := iv.Lower, iv.Upper
 
 	if math.IsInf(U, 1) {
-		g := -w * L / mu
-		h := w * math.Max(L/mu, 1e-16)
+		rL := L / mu
+		g := -w * rL
+		h := w * math.Max(rL, 1e-16)
 		return g, h
 	}
 	if L == U {
-		y := L
-		g := w * (1 - y/mu)
-		h := w * math.Max(y/mu, 1e-16)
+		r := L / mu
+		g := w * (1 - r)
+		h := w * math.Max(r, 1e-16)
 		return g, h
 	}
 	if L == 0 {
-		aU := math.Exp(-U / mu)
-		F := 1 - aU
-		if F < 1e-16 {
-			F = 1e-16
+		rU := U / mu
+		if rU <= 0 {
+			return 0, w * 1e-16
 		}
-		dF := aU * U / mu
-		g := -w * dF / F
-		h := w * math.Max(math.Abs(g), 1e-16)
+		if rU < 1e-6 {
+			// Taylor 展开防止 0/0 舍入失真：g/w ≈ 1 - rU/2 + rU^2/12，h/w ≈ rU/2 - rU^2/6
+			g := w * (1 - 0.5*rU + (rU*rU)/12.0)
+			h := w * math.Max(0.5*rU-(rU*rU)/6.0, 1e-16)
+			return g, h
+		}
+		aU := math.Exp(-rU)
+		Q := -math.Expm1(-rU)
+		if Q < 1e-300 {
+			Q = 1e-300
+		}
+		g := w * (rU * aU) / Q
+		rawH := rU * aU * (rU - Q) / (Q * Q)
+		h := w * math.Max(rawH, 1e-16)
 		return g, h
 	}
-	aL := math.Exp(-L / mu)
-	aU := math.Exp(-U / mu)
-	diff := aL - aU
-	if diff < 1e-16 {
-		diff = 1e-16
+	// 区间删失 0 < L < U < +Inf：在 log 空间消去 e^{-rL}，彻底避免大 r 下溢死区。
+	rL := L / mu
+	rU := U / mu
+	d := rU - rL
+	if d <= 0 {
+		g := w * (1 - rL)
+		h := w * math.Max(rL, 1e-16)
+		return g, h
 	}
-	dDiff := aL*L/mu - aU*U/mu
-	g := -w * dDiff / diff
-	h := w * math.Max(math.Abs(g), 1e-16)
+	if d < 1e-6 {
+		// 小区间长度极限同构于精确事件：g/w ≈ -rL + 1 - d/2，h/w ≈ rL + d/2
+		g := w * (-rL + 1 - 0.5*d + (d*d)/12.0)
+		h := w * math.Max(rL+0.5*d-(d*d)/6.0, 1e-16)
+		return g, h
+	}
+	expNegD := math.Exp(-d)
+	Q := -math.Expm1(-d)
+	if Q < 1e-300 {
+		Q = 1e-300
+	}
+	g := w * (-rL + (d*expNegD)/Q)
+	rawH := rL + (d*expNegD*(d-Q))/(Q*Q)
+	h := w * math.Max(rawH, 1e-16)
 	return g, h
 }
 
@@ -111,8 +142,11 @@ func weightedMeanPositive(labels, weights []float64) float64 {
 			continue
 		}
 		w := 1.0
-		if weights != nil {
+		if weights != nil && i < len(weights) {
 			w = weights[i]
+		}
+		if w <= 0 || math.IsNaN(w) {
+			continue
 		}
 		sw += w
 		sy += w * y

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/linkerlin/leaves/v2/data"
+	"github.com/linkerlin/leaves/v2/metrics"
 )
 
 func TestTweedieTrainSmoke(t *testing.T) {
@@ -67,6 +68,17 @@ func TestSurvivalCoxTrainSmoke(t *testing.T) {
 		if math.IsNaN(m) {
 			t.Fatal("nan margin")
 		}
+	}
+	got, err := learner.Eval(dm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := metrics.CoxNLogLik{}.Evaluate(dm.Labels(), margins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(got-want) > 1e-12 {
+		t.Fatalf("default eval %v != cox-nloglik %v", got, want)
 	}
 }
 

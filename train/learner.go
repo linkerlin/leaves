@@ -3,6 +3,7 @@ package train
 import (
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/linkerlin/leaves/v2/booster"
 	"github.com/linkerlin/leaves/v2/data"
@@ -11,6 +12,7 @@ import (
 	"github.com/linkerlin/leaves/v2/objective"
 	"github.com/linkerlin/leaves/v2/tree"
 	"github.com/linkerlin/leaves/v2/treebuilder"
+	"github.com/linkerlin/leaves/v2/util"
 )
 
 // Config 训练配置（T1/T2/T3）。
@@ -76,6 +78,7 @@ type Learner struct {
 	useGPUHist         bool
 	effectiveAccelMode string
 	accelLogged        bool
+	marginMu           sync.Mutex
 	marginEngine       *tree.BornEngine
 	marginGPULogged    bool
 	marginPredictGPU   int
@@ -85,8 +88,116 @@ type Learner struct {
 	categoryMaps       map[string]map[string]float64
 }
 
+// Validate 校验训练配置，对显式传入的非法值、非有限数与未知枚举立即报错（Fail-Fast）。
+func (cfg Config) Validate() error {
+	checkFiniteNonNeg := func(name string, v float64) error {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return fmt.Errorf("train: invalid %s=%v (must be finite and >= 0)", name, v)
+		}
+		return nil
+	}
+	if cfg.NumRound < 0 {
+		return fmt.Errorf("train: invalid NumRound=%d", cfg.NumRound)
+	}
+	if cfg.MaxDepth < 0 {
+		return fmt.Errorf("train: invalid MaxDepth=%d", cfg.MaxDepth)
+	}
+	if cfg.MaxLeaves < 0 {
+		return fmt.Errorf("train: invalid MaxLeaves=%d", cfg.MaxLeaves)
+	}
+	if cfg.MaxBin < 0 {
+		return fmt.Errorf("train: invalid MaxBin=%d", cfg.MaxBin)
+	}
+	if cfg.NumThreads < 0 {
+		return fmt.Errorf("train: invalid NumThreads=%d", cfg.NumThreads)
+	}
+	if cfg.NumParallelTree < 0 {
+		return fmt.Errorf("train: invalid NumParallelTree=%d", cfg.NumParallelTree)
+	}
+	if err := checkFiniteNonNeg("LearningRate", cfg.LearningRate); err != nil {
+		return err
+	}
+	if err := checkFiniteNonNeg("Lambda", cfg.Lambda); err != nil {
+		return err
+	}
+	if err := checkFiniteNonNeg("MinHessian", cfg.MinHessian); err != nil {
+		return err
+	}
+	if err := checkFiniteNonNeg("Gamma", cfg.Gamma); err != nil {
+		return err
+	}
+	if err := checkFiniteNonNeg("ScalePosWeight", cfg.ScalePosWeight); err != nil {
+		return err
+	}
+	if err := checkFiniteNonNeg("Subsample", cfg.Subsample); err != nil {
+		return err
+	}
+	if cfg.Subsample > 1 {
+		return fmt.Errorf("train: invalid Subsample=%v (must be <= 1)", cfg.Subsample)
+	}
+	if err := checkFiniteNonNeg("ColsampleByTree", cfg.ColsampleByTree); err != nil {
+		return err
+	}
+	if cfg.ColsampleByTree > 1 {
+		return fmt.Errorf("train: invalid ColsampleByTree=%v (must be <= 1)", cfg.ColsampleByTree)
+	}
+	if cfg.TweedieVariancePower != 0 {
+		if math.IsNaN(cfg.TweedieVariancePower) || math.IsInf(cfg.TweedieVariancePower, 0) ||
+			cfg.TweedieVariancePower <= 1 || cfg.TweedieVariancePower >= 2 {
+			return fmt.Errorf("train: invalid TweedieVariancePower=%v (must be in (1, 2))", cfg.TweedieVariancePower)
+		}
+	}
+	switch cfg.Booster {
+	case "", BoosterGBTree, BoosterGBLinear:
+	default:
+		return fmt.Errorf("train: unknown Booster %q", cfg.Booster)
+	}
+	switch cfg.TreeMethod {
+	case "", treebuilder.MethodAuto, treebuilder.MethodExact, treebuilder.MethodHist, treebuilder.MethodGPUHist:
+	default:
+		return fmt.Errorf("train: unknown TreeMethod %q", cfg.TreeMethod)
+	}
+	switch cfg.HistBinPolicy {
+	case "", treebuilder.HistBinGlobal, treebuilder.HistBinPerNode:
+	default:
+		return fmt.Errorf("train: unknown HistBinPolicy %q", cfg.HistBinPolicy)
+	}
+	switch cfg.LambdaRankPairMethod {
+	case "", LambdaRankPairFull, LambdaRankPairTopK, "top_k", LambdaRankPairMean:
+	default:
+		return fmt.Errorf("train: unknown LambdaRankPairMethod %q", cfg.LambdaRankPairMethod)
+	}
+	if cfg.DART != nil {
+		if math.IsNaN(cfg.DART.RateDrop) || math.IsInf(cfg.DART.RateDrop, 0) || cfg.DART.RateDrop < 0 || cfg.DART.RateDrop > 1 {
+			return fmt.Errorf("train: invalid DART.RateDrop=%v", cfg.DART.RateDrop)
+		}
+		if cfg.DART.SkipDrop < 0 {
+			return fmt.Errorf("train: invalid DART.SkipDrop=%d", cfg.DART.SkipDrop)
+		}
+		if math.IsNaN(cfg.DART.SkipDropProb) || math.IsInf(cfg.DART.SkipDropProb, 0) || cfg.DART.SkipDropProb < 0 || cfg.DART.SkipDropProb > 1 {
+			return fmt.Errorf("train: invalid DART.SkipDropProb=%v", cfg.DART.SkipDropProb)
+		}
+		switch cfg.DART.NormalizeType {
+		case "", "tree", "forest":
+		default:
+			return fmt.Errorf("train: unknown DART.NormalizeType %q", cfg.DART.NormalizeType)
+		}
+	}
+	if cfg.MultiOutputTree && len(cfg.MonotoneConstraints) > 0 {
+		for _, c := range cfg.MonotoneConstraints {
+			if c != 0 {
+				return fmt.Errorf("train: MonotoneConstraints cannot combine with MultiOutputTree")
+			}
+		}
+	}
+	return nil
+}
+
 // NewLearner 创建 Learner。
 func NewLearner(cfg Config) (*Learner, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	obj, err := objective.ByNameWithClass(cfg.Objective, cfg.NumClass)
 	if err != nil {
 		return nil, err
@@ -111,10 +222,10 @@ func NewLearner(cfg Config) (*Learner, error) {
 	if tw, ok := obj.(objective.Tweedie); ok && cfg.TweedieVariancePower > 0 {
 		obj = objective.ConfigureTweedie(tw, cfg.TweedieVariancePower)
 	}
-	if cfg.NumRound <= 0 {
+	if cfg.NumRound == 0 {
 		cfg.NumRound = 10
 	}
-	if cfg.LearningRate <= 0 {
+	if cfg.LearningRate == 0 {
 		cfg.LearningRate = 0.3
 	}
 	baseLR := cfg.LearningRate
@@ -124,10 +235,10 @@ func NewLearner(cfg Config) (*Learner, error) {
 	if cfg.TreeMethod == "" {
 		cfg.TreeMethod = treebuilder.MethodAuto
 	}
-	if cfg.Subsample <= 0 {
+	if cfg.Subsample == 0 {
 		cfg.Subsample = 1.0
 	}
-	if cfg.ColsampleByTree <= 0 {
+	if cfg.ColsampleByTree == 0 {
 		cfg.ColsampleByTree = 1.0
 	}
 	numGroups := 1
@@ -150,17 +261,19 @@ func NewLearner(cfg Config) (*Learner, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.EarlyStop != nil && metric != nil {
-		cfg.EarlyStop.Maximize = metricMaximize(metric)
-		if cfg.EarlyStop.bestRound == 0 {
-			if cfg.EarlyStop.Maximize {
-				cfg.EarlyStop.BestScore = -1e300
-			} else {
-				cfg.EarlyStop.BestScore = 1e300
-			}
-		}
+	if cfg.EarlyStop != nil {
+		cfg.EarlyStop = cloneEarlyStopping(cfg.EarlyStop, metricMaximize(metric))
 	}
 	return &Learner{cfg: cfg, obj: obj, numGroups: numGroups, metric: metric, baseLearningRate: baseLR}, nil
+}
+
+// Close 释放 Learner 持有的可选加速引擎资源。
+func (l *Learner) Close() error {
+	if l == nil {
+		return nil
+	}
+	l.closeMarginEngine()
+	return nil
 }
 
 // Fit 在 Matrix 上训练；支持 ExternalMemoryMatrix 多批次 hist 路径。
@@ -177,8 +290,8 @@ func (l *Learner) Fit(dm data.Matrix) error {
 	}
 	if d, ok := dm.(*data.Dense); ok && len(d.CategoryMaps) > 0 {
 		l.categoryMaps = d.CategoryMaps
-	} else if dwg, ok := dm.(*data.DenseWithGroups); ok && dwg.Dense != nil && len(dwg.Dense.CategoryMaps) > 0 {
-		l.categoryMaps = dwg.Dense.CategoryMaps
+	} else if dwg, ok := dm.(*data.DenseWithGroups); ok && dwg.Dense != nil && len(dwg.CategoryMaps) > 0 {
+		l.categoryMaps = dwg.CategoryMaps
 	}
 	l.beginTrainAccel(dm)
 	defer func() {
@@ -212,7 +325,9 @@ func (l *Learner) Fit(dm data.Matrix) error {
 	if err := l.initBooster(dm, labels); err != nil {
 		return err
 	}
-	l.metricHistory = nil
+	if l.resumeFromRound == 0 {
+		l.metricHistory = nil
+	}
 
 	predSize := n * g
 	preds := make([]float64, predSize)
@@ -231,7 +346,7 @@ func (l *Learner) Fit(dm data.Matrix) error {
 
 	for round := l.resumeFromRound; round < l.cfg.NumRound; round++ {
 		l.onRoundStart(round)
-		l.predictMarginsInternal(dm, preds, false)
+		l.predictTrainRoundMargins(dm, preds)
 		if isMC {
 			for i := 0; i < n; i++ {
 				copy(predRow, preds[i*g:(i+1)*g])
@@ -257,46 +372,78 @@ func (l *Learner) Fit(dm data.Matrix) error {
 			}
 		}
 		l.booster.Boost(dm, grad, hess)
-		var trainMetric float64
-		var metricOK bool
-		if l.metric != nil {
-			l.predictMarginsInternal(dm, evalPreds, false)
-			metricLabels := labels
-			if isMT {
-				metricLabels = targets
-			}
-			metricLabels, metricPreds := metricInputs(l.cfg, metricLabels, evalPreds, g)
-			if v, err := evaluateTrainMetric(l, metricLabels, metricPreds, dm); err == nil {
-				l.metricHistory = append(l.metricHistory, v)
-				trainMetric = v
-				metricOK = true
-			}
+		metricLabels := labels
+		if isMT {
+			metricLabels = targets
 		}
-		var evalMetric float64
-		var evalMetricOK bool
-		if l.cfg.EvalSet != nil {
-			if score, err := evalMetricOnSet(l, l.cfg.EvalSet); err == nil {
-				evalMetric = score
-				evalMetricOK = true
-			}
-		}
-		if err := l.onRoundEnd(round, trainMetric, metricOK, evalMetric, evalMetricOK); err != nil {
+		stop, err := l.finishRound(dm, metricLabels, round, evalPreds, g)
+		if err != nil {
 			return err
 		}
-		if l.cfg.EvalSet != nil && l.cfg.EarlyStop != nil && evalMetricOK {
-			if l.cfg.EarlyStop.update(evalMetric, round+1) {
-				break
-			}
-		}
-		if l.cfg.CheckpointEvery > 0 && l.cfg.CheckpointPath != "" && (round+1)%l.cfg.CheckpointEvery == 0 {
-			_ = SaveCheckpointFile(l.cfg.CheckpointPath, round+1, l)
+		if stop {
+			break
 		}
 	}
 	return nil
 }
 
+// predictTrainRoundMargins 在算梯度前先执行 DART 轮次抽样并做残差屏蔽预测。
+func (l *Learner) predictTrainRoundMargins(dm data.Matrix, preds []float64) {
+	if gt, ok := l.booster.(*booster.GBTree); ok {
+		gt.PrepareRound()
+		gt.PredictTrainMargins(dm, preds)
+		return
+	}
+	l.predictMarginsInternal(dm, preds, false)
+}
+
+// finishRound 统一计算训练/验证指标、触发回调、处理早停与原子保存检查点。
+func (l *Learner) finishRound(dm data.Matrix, metricLabels []float64, round int, evalPreds []float64, numGroups int) (stop bool, err error) {
+	var trainMetric float64
+	var metricOK bool
+	if l.metric != nil {
+		l.predictMarginsInternal(dm, evalPreds, false)
+		ml, mp := metricInputs(l.cfg, metricLabels, evalPreds, numGroups)
+		if v, err := evaluateTrainMetric(l, ml, mp, dm); err == nil {
+			l.metricHistory = append(l.metricHistory, v)
+			trainMetric = v
+			metricOK = true
+		}
+	}
+	var evalMetric float64
+	var evalMetricOK bool
+	if l.cfg.EvalSet != nil {
+		score, err := evalMetricOnSet(l, l.cfg.EvalSet)
+		if err != nil {
+			return false, fmt.Errorf("train: eval set metric failed at round %d: %w", round+1, err)
+		}
+		evalMetric = score
+		evalMetricOK = true
+	}
+	if err := l.onRoundEnd(round, trainMetric, metricOK, evalMetric, evalMetricOK); err != nil {
+		return false, err
+	}
+	if l.cfg.EvalSet != nil && l.cfg.EarlyStop != nil && evalMetricOK {
+		if l.cfg.EarlyStop.update(evalMetric, round+1) {
+			stop = true
+		}
+	}
+	if l.cfg.CheckpointEvery > 0 && l.cfg.CheckpointPath != "" && (round+1)%l.cfg.CheckpointEvery == 0 {
+		if err := SaveCheckpointFile(l.cfg.CheckpointPath, round+1, l); err != nil {
+			return false, err
+		}
+	}
+	return stop, nil
+}
+
 func (l *Learner) initBooster(dm data.Matrix, labels []float64) error {
 	if l.booster != nil {
+		if gt, ok := l.booster.(*booster.GBTree); ok {
+			if gt.Forest() != nil && dm.NumCol() != gt.Forest().NumFeatures {
+				return fmt.Errorf("train: matrix feature count %d != checkpoint model features %d", dm.NumCol(), gt.Forest().NumFeatures)
+			}
+			gt.UpdateBuildConfig(l.treebuilderCfg(dm), l.resolvedTreeMethod)
+		}
 		return nil
 	}
 	tbCfg := l.treebuilderCfg(dm)
@@ -356,9 +503,16 @@ func (l *Learner) initBooster(dm data.Matrix, labels []float64) error {
 	}
 }
 
+func (l *Learner) isBinaryObjective() bool {
+	if _, ok := l.obj.(objective.BinaryLogistic); ok {
+		return true
+	}
+	return l.cfg.Objective == ObjectiveBinaryLogistic
+}
+
 func (l *Learner) effectiveWeightAt(dm data.Matrix, labels []float64, i int) float64 {
 	w := data.WeightAt(dm, i)
-	if l.cfg.ScalePosWeight > 0 && l.cfg.ScalePosWeight != 1.0 && i < len(labels) && labels[i] > 0.5 {
+	if l.isBinaryObjective() && l.cfg.ScalePosWeight > 0 && l.cfg.ScalePosWeight != 1.0 && i < len(labels) && labels[i] > 0.5 {
 		w *= l.cfg.ScalePosWeight
 	}
 	return w
@@ -366,7 +520,7 @@ func (l *Learner) effectiveWeightAt(dm data.Matrix, labels []float64, i int) flo
 
 func (l *Learner) effectiveWeights(dm data.Matrix, labels []float64) []float64 {
 	rawW := dm.Weights()
-	if l.cfg.ScalePosWeight <= 0 || l.cfg.ScalePosWeight == 1.0 {
+	if !l.isBinaryObjective() || l.cfg.ScalePosWeight <= 0 || l.cfg.ScalePosWeight == 1.0 {
 		return rawW
 	}
 	n := len(labels)
@@ -405,7 +559,7 @@ func metricInputs(cfg Config, labels, margins []float64, numGroups int) ([]float
 	case ObjectiveBinaryLogistic:
 		probs := make([]float64, len(labels))
 		for i, m := range margins {
-			probs[i] = sigmoid(m)
+			probs[i] = util.Sigmoid(m)
 		}
 		return labels, probs
 	case ObjectiveMultiSoftmax, ObjectiveMultiSoftprob:
@@ -413,8 +567,7 @@ func metricInputs(cfg Config, labels, margins []float64, numGroups int) ([]float
 		probs := make([]float64, n*numGroups)
 		for i := 0; i < n; i++ {
 			row := margins[i*numGroups : (i+1)*numGroups]
-			p := softmaxRow(row)
-			copy(probs[i*numGroups:(i+1)*numGroups], p)
+			util.SoftmaxFloat64Slice(row, probs, i*numGroups)
 		}
 		return labels, probs
 	case ObjectivePoisson, ObjectiveGamma, ObjectiveTweedie:
@@ -430,29 +583,6 @@ func metricInputs(cfg Config, labels, margins []float64, numGroups int) ([]float
 		}
 		return labels, margins
 	}
-}
-
-func softmaxRow(row []float64) []float64 {
-	out := make([]float64, len(row))
-	maxV := row[0]
-	for _, v := range row[1:] {
-		if v > maxV {
-			maxV = v
-		}
-	}
-	sum := 0.0
-	for i, v := range row {
-		e := math.Exp(v - maxV)
-		out[i] = e
-		sum += e
-	}
-	if sum > 0 {
-		inv := 1 / sum
-		for i := range out {
-			out[i] *= inv
-		}
-	}
-	return out
 }
 
 // MetricHistory 返回每轮 eval metric。
@@ -516,13 +646,4 @@ func (l *Learner) PredictMargins(dm data.Matrix, out []float64) error {
 	}
 	l.predictMarginsInternal(dm, out, true)
 	return nil
-}
-
-func sigmoid(x float64) float64 {
-	if x >= 0 {
-		z := math.Exp(-x)
-		return 1 / (1 + z)
-	}
-	z := math.Exp(x)
-	return z / (1 + z)
 }

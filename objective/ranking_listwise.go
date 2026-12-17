@@ -42,15 +42,30 @@ func computeListwiseSoftmax(preds, labels, weights []float64, grad, hess []float
 		return
 	}
 
-	q := softmaxFromValues(labels)
-	p := softmaxFromValues(preds)
+	cleanLabels := make([]float64, n)
+	cleanPreds := make([]float64, n)
+	for i := 0; i < n; i++ {
+		if !math.IsNaN(labels[i]) && !math.IsInf(labels[i], 0) {
+			cleanLabels[i] = labels[i]
+		}
+		if !math.IsNaN(preds[i]) && !math.IsInf(preds[i], 0) {
+			cleanPreds[i] = preds[i]
+		}
+	}
+	q := softmaxFromValues(cleanLabels)
+	p := softmaxFromValues(cleanPreds)
 
 	const minHess = 1e-16
 	for i := 0; i < n; i++ {
 		w := weightAt(weights, i)
+		if w <= 0 || math.IsNaN(w) || math.IsInf(w, 0) {
+			grad[i] = 0
+			hess[i] = 0
+			continue
+		}
 		grad[i] = (p[i] - q[i]) * w
 		h := p[i] * (1 - p[i]) * w
-		if h < minHess {
+		if math.IsNaN(h) || math.IsInf(h, 0) || h < minHess {
 			h = minHess
 		}
 		hess[i] = h

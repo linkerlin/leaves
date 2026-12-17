@@ -1,20 +1,29 @@
 package data
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+
+	"github.com/linkerlin/leaves/v2/internal/safemath"
+)
 
 // BatchedMatrix 按批提供特征行，labels/weights 全量在内存（对标 XGBoost ExtMem）。
 type BatchedMatrix struct {
-	Cols     int
-	labels   []float64
-	weights  []float64
-	Batches  []*ExternalBatch
-	rowStart []int
+	Cols      int
+	labels    []float64
+	weights   []float64
+	Batches   []*ExternalBatch
+	rowStart  []int
+	totalRows int
 }
 
 // NewBatchedMatrix 从 ExternalBatch 列表构建外存矩阵视图。
 func NewBatchedMatrix(batches []*ExternalBatch, labels, weights []float64) (*BatchedMatrix, error) {
 	if len(batches) == 0 {
 		return nil, fmt.Errorf("data: empty external batches")
+	}
+	if batches[0] == nil {
+		return nil, fmt.Errorf("data: nil batch 0")
 	}
 	cols := batches[0].Cols
 	if cols <= 0 {
@@ -53,11 +62,12 @@ func NewBatchedMatrix(batches []*ExternalBatch, labels, weights []float64) (*Bat
 		off += b.Rows
 	}
 	return &BatchedMatrix{
-		Cols:     cols,
-		labels:   labels,
-		weights:  weights,
-		Batches:  batches,
-		rowStart: rowStart,
+		Cols:      cols,
+		labels:    labels,
+		weights:   weights,
+		Batches:   batches,
+		rowStart:  rowStart,
+		totalRows: total,
 	}, nil
 }
 
@@ -81,6 +91,9 @@ func SplitDense(d *Dense, batchRows int) (*BatchedMatrix, error) {
 			Rows: n,
 			Cols: d.Cols,
 			RowAt: func(row int, buf []float64) error {
+				if row < 0 || row >= n {
+					return fmt.Errorf("data: batch row %d out of range [0,%d)", row, n)
+				}
 				return d.Row(base+row, buf)
 			},
 		})
@@ -92,11 +105,7 @@ func (b *BatchedMatrix) NumRow() int {
 	if b == nil {
 		return 0
 	}
-	n := 0
-	for _, batch := range b.Batches {
-		n += batch.Rows
-	}
-	return n
+	return b.totalRows
 }
 
 func (b *BatchedMatrix) NumCol() int {
@@ -147,15 +156,16 @@ func (b *BatchedMatrix) Batch(i int) (*ExternalBatch, error) {
 }
 
 func (b *BatchedMatrix) locate(row int) (batchIdx, localRow int, err error) {
-	if row < 0 || row >= b.NumRow() {
+	if row < 0 || row >= b.totalRows {
 		return 0, 0, fmt.Errorf("data: row %d out of range", row)
 	}
-	for i := len(b.Batches) - 1; i >= 0; i-- {
-		if row >= b.rowStart[i] {
-			return i, row - b.rowStart[i], nil
-		}
+	i := sort.Search(len(b.rowStart), func(idx int) bool {
+		return b.rowStart[idx] > row
+	}) - 1
+	if i < 0 || i >= len(b.Batches) {
+		return 0, 0, fmt.Errorf("data: row %d not found", row)
 	}
-	return 0, 0, fmt.Errorf("data: row %d not found", row)
+	return i, row - b.rowStart[i], nil
 }
 
 // MaterializeExternal 将全部批次物化为 Dense（exact 路径或调试）。
@@ -165,7 +175,11 @@ func MaterializeExternal(em ExternalMemoryMatrix) (*Dense, error) {
 	}
 	n := em.NumRow()
 	c := em.NumCol()
-	vals := make([]float64, n*c)
+	total, ok := safemath.CheckedMulInt(n, c)
+	if !ok {
+		return nil, fmt.Errorf("data: materialize matrix size overflow (%dx%d)", n, c)
+	}
+	vals := make([]float64, total)
 	row := make([]float64, c)
 	for i := 0; i < n; i++ {
 		if err := em.Row(i, row); err != nil {

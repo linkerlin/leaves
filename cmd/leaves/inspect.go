@@ -4,26 +4,43 @@ import (
 	"flag"
 	"fmt"
 
-	leavesio "github.com/linkerlin/leaves/v2/io"
+	"github.com/linkerlin/leaves/v2/internal/artifact"
 	"github.com/linkerlin/leaves/v2/model"
 	"github.com/linkerlin/leaves/v2/tree"
 )
 
-func cmdInspect(args []string) error {
+type inspectFlags struct {
+	modelPath   *string
+	metricsPath *string
+}
+
+func newInspectFlags() (*flag.FlagSet, *inspectFlags) {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	fs.Usage = func() { fmt.Fprintln(fs.Output(), "用法: leaves inspect --model PATH [--metrics PATH]") }
-	modelPath := fs.String("model", "", "模型路径（必需）")
-	metricsPath := fs.String("metrics", "", "输出 JSON（空=stdout）")
-	if err := fs.Parse(args); err != nil {
+	f := &inspectFlags{
+		modelPath:   fs.String("model", "", "模型路径（必需）"),
+		metricsPath: fs.String("metrics", "", "输出 JSON（空=stdout）"),
+	}
+	return fs, f
+}
+
+func cmdInspect(args []string) error {
+	fs, f := newInspectFlags()
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if *modelPath == "" {
+	if *f.modelPath == "" {
 		return errUsage("--model 必需")
 	}
 
-	ir, objective, format, ov, err := loadModelIRWithQuant(*modelPath)
+	lm, err := artifact.LoadModel(*f.modelPath, false)
 	if err != nil {
 		return fmt.Errorf("parse model: %w", err)
+	}
+	defer func() { _ = lm.Close() }()
+	ir := lm.IR
+	if ir == nil {
+		return fmt.Errorf("parse model: model IR is nil")
 	}
 
 	kind := "unknown"
@@ -42,16 +59,11 @@ func cmdInspect(args []string) error {
 		nTrees = len(ir.Forest.Trees)
 	}
 
-	formatName := leavesio.SupportOf(format).Name
-	if ov != nil {
-		formatName = "leaves.quant.json"
-	}
-
 	doc := map[string]any{
 		"schema_version":      metricsSchemaVersion,
-		"file":                *modelPath,
-		"format":              formatName,
-		"objective":           objective,
+		"file":                *f.modelPath,
+		"format":              lm.FormatName,
+		"objective":           lm.Objective,
 		"kind":                kind,
 		"num_features":        ir.NumFeatures,
 		"n_output_groups":     ir.NOutputGroups,
@@ -59,10 +71,10 @@ func cmdInspect(args []string) error {
 		"n_trees":             nTrees,
 		"name":                ir.Name,
 	}
-	if ov != nil {
+	if lm.QuantOverlay != nil {
 		doc["quantized"] = true
-		doc["base_model"] = ov.Base
-		doc["quant_levels"] = ov.Levels
+		doc["base_model"] = lm.QuantOverlay.Base
+		doc["quant_levels"] = lm.QuantOverlay.Levels
 	}
 	if len(ir.FeatureNames) > 0 {
 		doc["feature_names"] = ir.FeatureNames
@@ -72,41 +84,37 @@ func cmdInspect(args []string) error {
 	}
 
 	if ir.Forest != nil {
-		f := ir.Forest
-		doc["n_boost_rounds"] = f.NEstimators()
-		doc["base_score"] = f.BaseScore
-		if len(f.BaseScores) > 0 {
-			doc["base_scores"] = f.BaseScores
+		ft := ir.Forest
+		doc["n_boost_rounds"] = ft.NEstimators()
+		doc["base_score"] = ft.BaseScore
+		if len(ft.BaseScores) > 0 {
+			doc["base_scores"] = ft.BaseScores
 		}
-		if f.NumParallelTree > 1 {
-			doc["num_parallel_tree"] = f.NumParallelTree
+		if ft.NumParallelTree > 1 {
+			doc["num_parallel_tree"] = ft.NumParallelTree
 		}
-		maxDepth := 0
-		totalNodes := 0
-		totalLeaves := 0
-		minLeaves := 0
-		maxLeaves := 0
+		maxDepth, totalNodes, totalLeaves, minLeaves, maxLeaves := 0, 0, 0, 0, 0
 		usedFeat := make(map[int]bool)
 
-		for ti := range f.Trees {
-			t := &f.Trees[ti]
-			d := t.MaxDepth
-			if d <= 0 && t.NumNodes > 0 {
-				d = computeTreeObservedDepth(t)
+		for ti := range ft.Trees {
+			tr := &ft.Trees[ti]
+			d := tr.MaxDepth
+			if d <= 0 && tr.NumNodes > 0 {
+				d = computeTreeObservedDepth(tr)
 			}
 			if d > maxDepth {
 				maxDepth = d
 			}
-			totalNodes += t.NumNodes
-			totalLeaves += t.NumLeaves
-			if ti == 0 || t.NumLeaves < minLeaves {
-				minLeaves = t.NumLeaves
+			totalNodes += tr.NumNodes
+			totalLeaves += tr.NumLeaves
+			if ti == 0 || tr.NumLeaves < minLeaves {
+				minLeaves = tr.NumLeaves
 			}
-			if t.NumLeaves > maxLeaves {
-				maxLeaves = t.NumLeaves
+			if tr.NumLeaves > maxLeaves {
+				maxLeaves = tr.NumLeaves
 			}
-			for ni := 0; ni < t.NumNodes && ni < len(t.SplitFeature); ni++ {
-				fi := int(t.SplitFeature[ni])
+			for ni := 0; ni < tr.NumNodes && ni < len(tr.SplitFeature); ni++ {
+				fi := int(tr.SplitFeature[ni])
 				if fi >= 0 {
 					usedFeat[fi] = true
 				}
@@ -147,32 +155,41 @@ func cmdInspect(args []string) error {
 		doc["base_score"] = ir.Linear.BaseScore
 		doc["linear_weights"] = ir.Linear.Weights
 	}
-
-	return writeJSON(*metricsPath, doc)
+	return writeJSON(*f.metricsPath, doc)
 }
 
 func computeTreeObservedDepth(t *tree.TreeIR) int {
 	if t == nil || t.NumNodes <= 0 {
 		return 0
 	}
-	visited := make([]bool, t.NumNodes)
+	color := make([]uint8, t.NumNodes)
+	memo := make([]int, t.NumNodes)
 	var walk func(node int) int
 	walk = func(node int) int {
-		if node < 0 || node >= t.NumNodes || visited[node] {
+		if node < 0 || node >= t.NumNodes {
 			return 0
 		}
-		visited[node] = true
-		ld, rd := 1, 1
+		if color[node] == 2 {
+			return memo[node]
+		}
+		if color[node] == 1 {
+			return 0
+		}
+		color[node] = 1
+		ld, rd := 0, 0
 		if node < len(t.LeftChild) && t.LeftChild[node] >= 0 {
-			ld = 1 + walk(int(t.LeftChild[node]))
+			ld = walk(int(t.LeftChild[node]))
 		}
 		if node < len(t.RightChild) && t.RightChild[node] >= 0 {
-			rd = 1 + walk(int(t.RightChild[node]))
+			rd = walk(int(t.RightChild[node]))
 		}
-		if ld > rd {
-			return ld
+		best := ld
+		if rd > best {
+			best = rd
 		}
-		return rd
+		memo[node] = best + 1
+		color[node] = 2
+		return memo[node]
 	}
 	return walk(0)
 }

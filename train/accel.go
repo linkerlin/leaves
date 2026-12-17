@@ -60,8 +60,10 @@ func usesHistTreeMethod(method string) bool {
 
 func (l *Learner) treebuilderCfg(dm data.Matrix) treebuilder.Config {
 	accel := l.effectiveAccelMode
-	if accel == "" {
+	if accel == "" && dm != nil {
 		accel = l.resolveEffectiveAccel(dm.NumRow())
+	} else if accel == "" {
+		accel = l.cfg.AccelMode
 	}
 	cfg := treebuilder.Config{
 		MaxDepth:            l.cfg.MaxDepth,
@@ -85,7 +87,7 @@ func (l *Learner) treebuilderCfg(dm data.Matrix) treebuilder.Config {
 		if cfg.HistBinPolicy == "" {
 			cfg.HistBinPolicy = treebuilder.HistBinGlobal
 		}
-		if cfg.HistBinPolicy == treebuilder.HistBinGlobal {
+		if cfg.HistBinPolicy == treebuilder.HistBinGlobal && dm != nil {
 			if em, ok := dm.(data.ExternalMemoryMatrix); ok && em.NumBatches() > 1 {
 				cfg.GlobalBins = treebuilder.BuildGlobalHistBinsExternal(em, l.cfg.MaxBin, nil)
 			} else {

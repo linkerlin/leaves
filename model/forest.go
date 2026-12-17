@@ -9,7 +9,12 @@ type forestSource interface {
 
 // Forest 返回树模型的 ForestIR；线性模型返回 nil。
 func (e *Ensemble) Forest() *tree.ForestIR {
-	if fs, ok := e.engine.(forestSource); ok {
+	s, err := e.acquire()
+	if err != nil {
+		return nil
+	}
+	defer e.unpin(s)
+	if fs, ok := s.eng.(forestSource); ok {
 		return fs.Forest()
 	}
 	return nil

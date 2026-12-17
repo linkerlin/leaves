@@ -9,8 +9,11 @@ import (
 
 // Gate parity 门禁阈值。
 type Gate struct {
-	// MaxMarginDiff 单样本 margin 最大允许偏差；0 表示仅要求完全一致（量化后通常不可达）。
+	// MaxMarginDiff 单样本 margin 最大允许偏差；若 MaxFailRate > 0 则作为判定超限样本阈值，
+	// 若 MaxFailRate == 0 则同时作为绝对上界。
 	MaxMarginDiff float64
+	// HardMaxMarginDiff 可选绝对硬上限（>0 时无论 MaxFailRate 如何，超限即拒绝）。
+	HardMaxMarginDiff float64
 	// MaxThresholdErr 数值阈值反量化最大误差上界；0 表示跳过此项。
 	MaxThresholdErr float64
 	// MaxFailRate 超过 MaxMarginDiff 的样本占比上界；0 表示不允许失败。
@@ -33,31 +36,55 @@ type ParityResult struct {
 	MeanMarginDiff  float64
 	MaxThresholdErr float64
 	Failures        int
+
+	hasFailureCounts  bool
+	countedFailThresh float64
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 // Pass 是否通过门禁。
 func (r ParityResult) Pass(g Gate) bool {
-	if r.Samples == 0 {
+	if r.Samples <= 0 {
+		return false
+	}
+	if !isFinite(r.MaxMarginDiff) || !isFinite(r.MeanMarginDiff) || !isFinite(r.MaxThresholdErr) {
+		return false
+	}
+	if math.IsNaN(g.MaxThresholdErr) || math.IsNaN(g.HardMaxMarginDiff) || math.IsNaN(g.MaxMarginDiff) || math.IsNaN(g.MaxFailRate) {
 		return false
 	}
 	if g.MaxThresholdErr > 0 && r.MaxThresholdErr > g.MaxThresholdErr {
 		return false
 	}
-	if g.MaxMarginDiff > 0 && r.MaxMarginDiff > g.MaxMarginDiff {
+	if g.HardMaxMarginDiff > 0 && r.MaxMarginDiff > g.HardMaxMarginDiff {
 		return false
 	}
-	if g.MaxFailRate >= 0 && g.MaxMarginDiff > 0 {
-		rate := float64(r.Failures) / float64(r.Samples)
-		if rate > g.MaxFailRate {
+	if g.MaxMarginDiff > 0 {
+		if g.MaxFailRate <= 0 && r.MaxMarginDiff > g.MaxMarginDiff {
 			return false
+		}
+		if g.MaxFailRate >= 0 {
+			if (!r.hasFailureCounts || r.countedFailThresh != g.MaxMarginDiff) && r.MaxMarginDiff > g.MaxMarginDiff {
+				return false
+			}
+			rate := float64(r.Failures) / float64(r.Samples)
+			if rate > g.MaxFailRate {
+				return false
+			}
 		}
 	}
 	return true
 }
 
-// CheckParity 对比原始 Forest 与量化森林在样本上的 margin 差异。
-func CheckParity(orig *tree.ForestIR, qf *QuantizedForest, rows [][]float64, nEstimators int) ParityResult {
+func checkParitySinglePass(orig *tree.ForestIR, qf *QuantizedForest, rows [][]float64, nEstimators int, failDiffThresh float64) ParityResult {
 	var r ParityResult
+	if failDiffThresh > 0 {
+		r.hasFailureCounts = true
+		r.countedFailThresh = failDiffThresh
+	}
 	if orig == nil || qf == nil {
 		return r
 	}
@@ -66,31 +93,29 @@ func CheckParity(orig *tree.ForestIR, qf *QuantizedForest, rows [][]float64, nEs
 	if g <= 0 {
 		g = 1
 	}
+	nativeBuf := make([]float64, g)
+	quantBuf := make([]float64, g)
 	var sumDiff float64
 	for _, fvals := range rows {
 		if len(fvals) < orig.NumFeatures {
 			continue
 		}
 		r.Samples++
-		native := tree.ForestMargins(orig, fvals, nEstimators)
-		quant := forestMarginsQ(qf, fvals, nEstimators)
+		tree.ForestMarginsInto(orig, fvals, nEstimators, nativeBuf)
+		forestMarginsQInto(qf, fvals, nEstimators, quantBuf)
 		var rowMax float64
 		for k := 0; k < g; k++ {
-			var a, b float64
-			if k < len(native) {
-				a = native[k]
-			}
-			if k < len(quant) {
-				b = quant[k]
-			}
-			d := math.Abs(a - b)
-			if d > rowMax {
+			d := math.Abs(nativeBuf[k] - quantBuf[k])
+			if math.IsNaN(d) || d > rowMax {
 				rowMax = d
 			}
 		}
 		sumDiff += rowMax
-		if rowMax > r.MaxMarginDiff {
+		if math.IsNaN(rowMax) || rowMax > r.MaxMarginDiff {
 			r.MaxMarginDiff = rowMax
+		}
+		if failDiffThresh > 0 && (math.IsNaN(rowMax) || rowMax > failDiffThresh) {
+			r.Failures++
 		}
 	}
 	if r.Samples > 0 {
@@ -99,39 +124,14 @@ func CheckParity(orig *tree.ForestIR, qf *QuantizedForest, rows [][]float64, nEs
 	return r
 }
 
-// CheckParityWithGate 运行 parity 并在未通过时返回 error。
+// CheckParity 对比原始 Forest 与量化森林在样本上的 margin 差异。
+func CheckParity(orig *tree.ForestIR, qf *QuantizedForest, rows [][]float64, nEstimators int) ParityResult {
+	return checkParitySinglePass(orig, qf, rows, nEstimators, 0)
+}
+
+// CheckParityWithGate 运行单趟 parity 检查并在未通过时返回 error。
 func CheckParityWithGate(orig *tree.ForestIR, qf *QuantizedForest, rows [][]float64, nEstimators int, g Gate) (ParityResult, error) {
-	r := CheckParity(orig, qf, rows, nEstimators)
-	if g.MaxMarginDiff > 0 {
-		for _, fvals := range rows {
-			if len(fvals) < orig.NumFeatures {
-				continue
-			}
-			native := tree.ForestMargins(orig, fvals, nEstimators)
-			quant := forestMarginsQ(qf, fvals, nEstimators)
-			ng := orig.NumOutputGroups
-			if ng <= 0 {
-				ng = 1
-			}
-			var rowMax float64
-			for k := 0; k < ng; k++ {
-				var a, b float64
-				if k < len(native) {
-					a = native[k]
-				}
-				if k < len(quant) {
-					b = quant[k]
-				}
-				d := math.Abs(a - b)
-				if d > rowMax {
-					rowMax = d
-				}
-			}
-			if rowMax > g.MaxMarginDiff {
-				r.Failures++
-			}
-		}
-	}
+	r := checkParitySinglePass(orig, qf, rows, nEstimators, g.MaxMarginDiff)
 	if !r.Pass(g) {
 		return r, fmt.Errorf("quantize: parity gate failed: max_margin_diff=%.6g mean=%.6g max_thresh_err=%.6g failures=%d/%d",
 			r.MaxMarginDiff, r.MeanMarginDiff, r.MaxThresholdErr, r.Failures, r.Samples)

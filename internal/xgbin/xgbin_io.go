@@ -3,6 +3,14 @@ package xgbin
 import (
 	"bufio"
 	"encoding/binary"
+	"fmt"
+)
+
+const (
+	maxBinaryStringLen  uint64 = 16 * 1024 * 1024 // 16 MiB
+	maxBinarySliceElems uint64 = 64 * 1024 * 1024 // 64M elements
+	maxBinaryNumTrees   int32  = 1_000_000
+	maxBinaryTreeNodes  int32  = 10_000_000
 )
 
 // Most data structures from this packages are mirrors from original XGBoost
@@ -174,6 +182,9 @@ func ReadString(reader *bufio.Reader) (string, error) {
 	if size == 0 {
 		return "", nil
 	}
+	if size > maxBinaryStringLen {
+		return "", fmt.Errorf("xgbin: string length %d exceeds limit %d", size, maxBinaryStringLen)
+	}
 	bytes := make([]byte, size)
 	err = binary.Read(reader, binary.LittleEndian, &bytes)
 	if err != nil {
@@ -193,10 +204,23 @@ func ReadFloat32Slice(reader *bufio.Reader) ([]float32, error) {
 	if size == 0 {
 		return nil, nil
 	}
-	vec := make([]float32, size)
-	err = binary.Read(reader, binary.LittleEndian, &vec)
-	if err != nil {
-		return nil, err
+	if size > maxBinarySliceElems {
+		return nil, fmt.Errorf("xgbin: float32 slice length %d exceeds limit %d", size, maxBinarySliceElems)
+	}
+	const chunkElems = 4096
+	vec := make([]float32, 0, minUint64(size, chunkElems))
+	var tmp [chunkElems]float32
+	rem := size
+	for rem > 0 {
+		step := rem
+		if step > chunkElems {
+			step = chunkElems
+		}
+		if err := binary.Read(reader, binary.LittleEndian, tmp[:step]); err != nil {
+			return nil, err
+		}
+		vec = append(vec, tmp[:step]...)
+		rem -= step
 	}
 	return vec, nil
 }
@@ -212,12 +236,32 @@ func ReadInt32Slice(reader *bufio.Reader) ([]int32, error) {
 	if size == 0 {
 		return nil, nil
 	}
-	vec := make([]int32, size)
-	err = binary.Read(reader, binary.LittleEndian, &vec)
-	if err != nil {
-		return nil, err
+	if size > maxBinarySliceElems {
+		return nil, fmt.Errorf("xgbin: int32 slice length %d exceeds limit %d", size, maxBinarySliceElems)
+	}
+	const chunkElems = 4096
+	vec := make([]int32, 0, minUint64(size, chunkElems))
+	var tmp [chunkElems]int32
+	rem := size
+	for rem > 0 {
+		step := rem
+		if step > chunkElems {
+			step = chunkElems
+		}
+		if err := binary.Read(reader, binary.LittleEndian, tmp[:step]); err != nil {
+			return nil, err
+		}
+		vec = append(vec, tmp[:step]...)
+		rem -= step
 	}
 	return vec, nil
+}
+
+func minUint64(a, b uint64) int {
+	if a < b {
+		return int(a)
+	}
+	return int(b)
 }
 
 // ReadModelHeader reads header info from binary model file
@@ -249,6 +293,9 @@ func ReadGBTreeModel(reader *bufio.Reader) (*GBTreeModel, error) {
 	if err != nil {
 		return nil, err
 	}
+	if gBTreeModel.Param.NumTrees < 0 || gBTreeModel.Param.NumTrees > maxBinaryNumTrees {
+		return nil, fmt.Errorf("xgbin: invalid num_trees %d", gBTreeModel.Param.NumTrees)
+	}
 
 	for i := int32(0); i < gBTreeModel.Param.NumTrees; i++ {
 		tree, err := ReadTreeModel(reader)
@@ -277,8 +324,15 @@ func ReadTreeModel(reader *bufio.Reader) (*TreeModel, error) {
 	if err != nil {
 		return nil, err
 	}
-	treeModel.Nodes = make([]Node, 0, treeModel.Param.NumNodes)
-	treeModel.Stats = make([]RTreeNodeStat, 0, treeModel.Param.NumNodes)
+	if treeModel.Param.NumNodes <= 0 || treeModel.Param.NumNodes > maxBinaryTreeNodes {
+		return nil, fmt.Errorf("xgbin: invalid num_nodes %d", treeModel.Param.NumNodes)
+	}
+	capNodes := int(treeModel.Param.NumNodes)
+	if capNodes > 4096 {
+		capNodes = 4096
+	}
+	treeModel.Nodes = make([]Node, 0, capNodes)
+	treeModel.Stats = make([]RTreeNodeStat, 0, capNodes)
 	for i := int32(0); i < treeModel.Param.NumNodes; i++ {
 		node := Node{}
 		err := ReadStruct(reader, &node)

@@ -15,10 +15,12 @@ type Config struct {
 	// 剩余槽位只填未交互 Item，便于发牌 recent 过滤后仍有候选。
 	// 0 表示默认 min(40, PerUser/2)。
 	MaxKnown int
+	// HistorySamples 可选历史交互（非 train 切分用于构建用户偏好画像，避免使用未来测试标签）。
+	HistorySamples []recsys.Interaction
 }
 
 // Run 为 split 内各 User 生成 PerUser 条召回。
-// 策略：先放部分已交互正样本（标签），再按 Tag/热度补未交互候选。
+// 策略：训练期可按历史交互构造 LTR 候选；非训练期（test/val）禁用未来标签偏好与真值分偏置。
 func Run(
 	split string,
 	samples []recsys.Interaction,
@@ -50,12 +52,26 @@ func Run(
 	}
 	tagIndex := buildTagIndex(catalog)
 	globalByPop := sortedByPop(catalog)
-	userPrefTags := preferredTags(samples)
-	knownByUser := knownItems(samples)
+	isTrain := split == "train"
+	var userPrefTags map[string]map[string]float64
+	var knownByUser map[string][]knownItem
+	if isTrain {
+		userPrefTags = preferredTags(samples)
+		knownByUser = knownItems(samples)
+	} else {
+		// 非训练集禁止读取评估期内真实交互样本或偏好，仅允许从历史交互提取。
+		userPrefTags = preferredTags(cfg.HistorySamples)
+	}
+
+	users := make([]string, 0, len(userSet))
+	for u := range userSet {
+		users = append(users, u)
+	}
+	sort.Strings(users)
 
 	var out []recsys.RecallRow
-	for u := range userSet {
-		rows, err := recallOneUser(u, userPrefTags[u], knownByUser[u], catByID, tagIndex, globalByPop, cfg.PerUser, cfg.MaxKnown)
+	for _, u := range users {
+		rows, err := recallOneUser(u, isTrain, userPrefTags[u], knownByUser[u], catByID, tagIndex, globalByPop, cfg.PerUser, cfg.MaxKnown)
 		if err != nil {
 			return nil, err
 		}
@@ -64,6 +80,9 @@ func Run(
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].User != out[j].User {
 			return out[i].User < out[j].User
+		}
+		if out[i].RecallScore == out[j].RecallScore {
+			return out[i].Item < out[j].Item
 		}
 		return out[i].RecallScore > out[j].RecallScore
 	})
@@ -123,7 +142,12 @@ func knownItems(samples []recsys.Interaction) map[string][]knownItem {
 		for _, v := range m {
 			list = append(list, v)
 		}
-		sort.Slice(list, func(i, j int) bool { return list[i].score > list[j].score })
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].score == list[j].score {
+				return list[i].item < list[j].item
+			}
+			return list[i].score > list[j].score
+		})
 		out[u] = list
 	}
 	return out
@@ -136,7 +160,11 @@ func buildTagIndex(catalog []recsys.CatalogItem) map[string][]recsys.CatalogItem
 	}
 	for tag := range idx {
 		sort.Slice(idx[tag], func(i, j int) bool {
-			return featAt(idx[tag][i], 0) > featAt(idx[tag][j], 0)
+			fi, fj := featAt(idx[tag][i], 0), featAt(idx[tag][j], 0)
+			if fi == fj {
+				return idx[tag][i].Item < idx[tag][j].Item
+			}
+			return fi > fj
 		})
 	}
 	return idx
@@ -144,12 +172,19 @@ func buildTagIndex(catalog []recsys.CatalogItem) map[string][]recsys.CatalogItem
 
 func sortedByPop(catalog []recsys.CatalogItem) []recsys.CatalogItem {
 	out := append([]recsys.CatalogItem(nil), catalog...)
-	sort.Slice(out, func(i, j int) bool { return featAt(out[i], 0) > featAt(out[j], 0) })
+	sort.Slice(out, func(i, j int) bool {
+		fi, fj := featAt(out[i], 0), featAt(out[j], 0)
+		if fi == fj {
+			return out[i].Item < out[j].Item
+		}
+		return fi > fj
+	})
 	return out
 }
 
 func recallOneUser(
 	user string,
+	isTrain bool,
 	tagScores map[string]float64,
 	known []knownItem,
 	catByID map[string]recsys.CatalogItem,
@@ -165,7 +200,12 @@ func recallOneUser(
 	for t, s := range tagScores {
 		tags = append(tags, tagRank{t, s})
 	}
-	sort.Slice(tags, func(i, j int) bool { return tags[i].score > tags[j].score })
+	sort.Slice(tags, func(i, j int) bool {
+		if tags[i].score == tags[j].score {
+			return tags[i].tag < tags[j].tag
+		}
+		return tags[i].score > tags[j].score
+	})
 	if len(tags) == 0 {
 		for t := range tagIndex {
 			tags = append(tags, tagRank{t, 0})
@@ -187,7 +227,7 @@ func recallOneUser(
 		})
 	}
 
-	// 1) 已交互正样本（LTR 标签），限量
+	// 1) 待评测/训练正样本候选池（LTR 标签）：非训练期严格禁用真值 score 抬高 RecallScore。
 	nKnown := 0
 	for _, k := range known {
 		if nKnown >= maxKnown || len(out) >= need {
@@ -198,50 +238,57 @@ func recallOneUser(
 			// catalog 缺项时用交互 Tag + 零特征兜底
 			it = recsys.CatalogItem{Item: k.item, Tag: k.tag, Feats: []float64{0, 0, 0, 0}}
 		}
-		// 召回分：偏好标签 + 星级
-		rs := 1.0 + 0.2*k.score
-		if len(it.Feats) > 0 {
-			rs += 0.1 * featAt(it, 0)
+		var rs float64
+		if isTrain {
+			rs = 1.0 + 0.2*k.score
+			if len(it.Feats) > 0 {
+				rs += 0.1 * featAt(it, 0)
+			}
+		} else {
+			rs = 0.3*featAt(it, 0) + 0.2*featAt(it, 1)
 		}
 		pick(it, rs)
 		nKnown++
 	}
 
-	// 2) 未交互：按偏好 Tag 热度
-	for len(out) < need {
-		progress := false
-		for _, tr := range tags {
-			pool := tagIndex[tr.tag]
-			for _, it := range pool {
-				if len(out) >= need {
-					break
-				}
-				if _, ok := seen[it.Item]; ok {
-					continue
-				}
-				rs := 0.5*tr.score + 0.3*featAt(it, 0) + 0.2*featAt(it, 1)
-				pick(it, rs)
-				progress = true
-				if len(out) >= need {
-					break
-				}
+	// 2) 未交互：按归一化历史偏好 Tag 权重与特征热度统一打分排序
+	maxTagScore := 0.0
+	for _, s := range tagScores {
+		if s > maxTagScore {
+			maxTagScore = s
+		}
+	}
+	if len(out) < need {
+		type scoredCand struct {
+			it recsys.CatalogItem
+			rs float64
+		}
+		var cands []scoredCand
+		for _, it := range global {
+			if _, ok := seen[it.Item]; ok {
+				continue
 			}
+			tagNorm := 0.0
+			if maxTagScore > 0 {
+				tagNorm = tagScores[it.Tag] / maxTagScore
+			}
+			rs := 0.5*tagNorm + 0.3*featAt(it, 0) + 0.2*featAt(it, 1)
+			cands = append(cands, scoredCand{it: it, rs: rs})
 		}
-		if !progress {
-			break
+		sort.Slice(cands, func(i, j int) bool {
+			if cands[i].rs == cands[j].rs {
+				return cands[i].it.Item < cands[j].it.Item
+			}
+			return cands[i].rs > cands[j].rs
+		})
+		for _, c := range cands {
+			if len(out) >= need {
+				break
+			}
+			pick(c.it, c.rs)
 		}
 	}
-	// 3) 全局热门未交互补齐
-	for _, it := range global {
-		if len(out) >= need {
-			break
-		}
-		if _, ok := seen[it.Item]; ok {
-			continue
-		}
-		rs := 0.3*featAt(it, 0) + 0.2*featAt(it, 1)
-		pick(it, rs)
-	}
+	_ = tags
 	if len(out) != need {
 		return nil, fmt.Errorf("recall: user %s got %d items, want %d", user, len(out), need)
 	}

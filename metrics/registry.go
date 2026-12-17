@@ -25,7 +25,10 @@ func Resolve(name string, opt Options) (Metric, error) {
 		opt.NDCGK = k
 		key = base
 	}
-	if f, ok := extraMetrics[key]; ok {
+	metricsMu.RLock()
+	f, ok := extraMetrics[key]
+	metricsMu.RUnlock()
+	if ok {
 		return f(opt)
 	}
 	return nil, fmt.Errorf("metrics: unsupported %q (register with metrics.Register)", name)
@@ -66,17 +69,18 @@ func NormalizeName(name string) string {
 // XGBoostNameTable 返回 leaves 指标与 XGBoost 名称对照（文档 / 训练默认）。
 func XGBoostNameTable() map[string]string {
 	return map[string]string{
-		"rmse":     "reg:squarederror 默认",
-		"mae":      "reg:absoluteerror（leaves 用 margin/原值）",
-		"mape":     "reg:mape",
-		"rmsle":    "reg:rmsle",
-		"logloss":  "binary:logistic",
-		"error":    "binary:logistic（阈值 0.5）",
-		"auc":      "binary:logistic 默认 eval",
-		"mlogloss": "multi:softprob",
-		"merror":   "multi:softmax",
-		"ndcg":     "rank:ndcg",
-		"map":      "rank:map",
+		"rmse":        "reg:squarederror 默认",
+		"mae":         "reg:absoluteerror（leaves 用 margin/原值）",
+		"mape":        "reg:mape",
+		"rmsle":       "reg:rmsle",
+		"logloss":     "binary:logistic",
+		"error":       "binary:logistic（阈值 0.5）",
+		"auc":         "binary:logistic 默认 eval",
+		"mlogloss":    "multi:softprob",
+		"merror":      "multi:softmax",
+		"ndcg":        "rank:ndcg",
+		"map":         "rank:map",
+		"cox-nloglik": "survival:cox 默认 eval",
 	}
 }
 
@@ -90,9 +94,11 @@ func Evaluate(m Metric, yTrue, yPred []float64, groups []int) (float64, error) {
 
 // RegisteredNames 返回已注册指标名（归一化后）。
 func RegisteredNames() []string {
+	metricsMu.RLock()
 	out := make([]string, 0, len(extraMetrics))
 	for k := range extraMetrics {
 		out = append(out, k)
 	}
+	metricsMu.RUnlock()
 	return out
 }

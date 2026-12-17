@@ -28,13 +28,25 @@ func (t Tweedie) power() float64 {
 }
 
 func (t Tweedie) GradHess(pred, label, weight float64) (float64, float64) {
+	if weight <= 0 {
+		return 0, 0
+	}
 	if label < 0 {
 		label = 0
 	}
 	rho := t.power()
+	p := clampExpArg(pred)
 	w := weight
-	grad := -label*math.Exp((1-rho)*pred) + math.Exp((2-rho)*pred)
-	hess := -label*(1-rho)*math.Exp((1-rho)*pred) + (2-rho)*math.Exp((2-rho)*pred)
+	a := math.Exp((1 - rho) * p)
+	b := math.Exp((2 - rho) * p)
+	var grad, hess float64
+	if label == 0 {
+		grad = b
+		hess = (2 - rho) * b
+	} else {
+		grad = -label*a + b
+		hess = -label*(1-rho)*a + (2-rho)*b
+	}
 	if hess < 1e-16 {
 		hess = 1e-16
 	}

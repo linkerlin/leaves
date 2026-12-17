@@ -8,35 +8,77 @@ import (
 
 // forestMarginsQ 与 tree.ForestMargins 等价，但数值分裂使用量化阈值。
 func forestMarginsQ(qf *QuantizedForest, fvals []float64, nEstimators int) []float64 {
-	f := &qf.Forest
-	if f == nil {
+	if qf == nil {
 		return nil
 	}
-	g := f.NumOutputGroups
+	g := qf.Forest.NumOutputGroups
 	if g <= 0 {
 		g = 1
 	}
 	out := make([]float64, g)
+	forestMarginsQInto(qf, fvals, nEstimators, out)
+	return out
+}
+
+func forestMarginsQInto(qf *QuantizedForest, fvals []float64, nEstimators int, out []float64) {
+	if qf == nil {
+		return
+	}
+	f := &qf.Forest
+	g := f.NumOutputGroups
+	if g <= 0 {
+		g = 1
+	}
+	if len(out) < g {
+		return
+	}
 	for k := 0; k < g; k++ {
 		out[k] = classBaseScore(f, k)
 	}
 	nEst := adjustNEstimators(f, nEstimators)
 	if nEst <= 0 {
-		return out
+		return
 	}
 	if len(f.IterationIndptr) > 1 {
+		var stackCounts [16]int
+		var counts []int
+		if f.AverageOutput {
+			if g <= len(stackCounts) {
+				counts = stackCounts[:g]
+			} else {
+				counts = make([]int, g)
+			}
+		}
 		for iter := 0; iter < nEst; iter++ {
 			if iter+1 >= len(f.IterationIndptr) {
 				break
 			}
 			for ti := f.IterationIndptr[iter]; ti < f.IterationIndptr[iter+1]; ti++ {
-				addTreeToMarginsQ(out, qf, ti, fvals, 1.0)
+				addTreeToMarginsQ(out[:g], qf, ti, fvals, 1.0)
+				if f.AverageOutput && ti >= 0 && ti < len(f.Trees) {
+					t := &f.Trees[ti]
+					if t.OutputDim > 1 {
+						for d := 0; d < t.OutputDim && d < g; d++ {
+							counts[d]++
+						}
+					} else {
+						k := tree.ForestTreeClassIndex(f, ti)
+						if k >= 0 && k < g {
+							counts[k]++
+						}
+					}
+				}
 			}
 		}
 		if f.AverageOutput {
-			scaleExceptBase(f, out, 1.0/float64(nEst))
+			for k := range out[:g] {
+				if counts[k] > 0 {
+					base := classBaseScore(f, k)
+					out[k] = base + (out[k]-base)/float64(counts[k])
+				}
+			}
 		}
-		return out
+		return
 	}
 	coef := 1.0
 	if f.AverageOutput {
@@ -48,10 +90,9 @@ func forestMarginsQ(qf *QuantizedForest, fvals []float64, nEstimators int) []flo
 			if treeIdx >= len(f.Trees) {
 				continue
 			}
-			addTreeToMarginsQ(out, qf, treeIdx, fvals, coef)
+			addTreeToMarginsQ(out[:g], qf, treeIdx, fvals, coef)
 		}
 	}
-	return out
 }
 
 func addTreeToMarginsQ(out []float64, qf *QuantizedForest, treeIdx int, fvals []float64, coef float64) {
@@ -68,7 +109,7 @@ func addTreeToMarginsQ(out []float64, qf *QuantizedForest, treeIdx int, fvals []
 		}
 		return
 	}
-	k := forestTreeClassIndex(f, treeIdx)
+	k := tree.ForestTreeClassIndex(f, treeIdx)
 	if k >= 0 && k < len(out) {
 		out[k] += predictTreeScalarQ(qf, treeIdx, t, fvals) * w
 	}
@@ -81,7 +122,7 @@ func predictTreeScalarQ(qf *QuantizedForest, treeIdx int, t *tree.TreeIR, fvals 
 		}
 		return 0
 	}
-	return treeLeafScalarQ(t, walkTreeQ(qf, treeIdx, t, fvals))
+	return tree.TreeLeafScalar(t, walkTreeQ(qf, treeIdx, t, fvals))
 }
 
 func treeVectorMarginQ(qf *QuantizedForest, treeIdx int, t *tree.TreeIR, fvals []float64) []float64 {
@@ -103,38 +144,43 @@ func treeVectorMarginQ(qf *QuantizedForest, treeIdx int, t *tree.TreeIR, fvals [
 }
 
 func walkTreeQ(qf *QuantizedForest, treeIdx int, t *tree.TreeIR, fvals []float64) int32 {
-	nodeIdx := int32(0)
-	for {
-		leftIsLeaf := t.LeftChild[nodeIdx] < 0
-		rightIsLeaf := t.RightChild[nodeIdx] < 0
-		goLeft := treeDecisionQ(qf, treeIdx, t, int(nodeIdx), fvals)
-		if goLeft {
-			if leftIsLeaf {
-				return t.LeftChild[nodeIdx]
-			}
-			nodeIdx = t.LeftChild[nodeIdx]
-		} else {
-			if rightIsLeaf {
-				return t.RightChild[nodeIdx]
-			}
-			nodeIdx = t.RightChild[nodeIdx]
-		}
+	if t == nil || t.NumNodes <= 0 {
+		return ^int32(0)
 	}
+	nodeIdx := int32(0)
+	for step := 0; step < t.NumNodes; step++ {
+		if nodeIdx < 0 || int(nodeIdx) >= len(t.LeftChild) || int(nodeIdx) >= len(t.RightChild) {
+			return 0
+		}
+		leftChild := t.LeftChild[nodeIdx]
+		rightChild := t.RightChild[nodeIdx]
+		goLeft := treeDecisionQ(qf, treeIdx, t, int(nodeIdx), fvals)
+		var next int32
+		if goLeft {
+			next = leftChild
+		} else {
+			next = rightChild
+		}
+		if next < 0 {
+			return next
+		}
+		nodeIdx = next
+	}
+	return 0
 }
 
 func treeDecisionQ(qf *QuantizedForest, treeIdx int, t *tree.TreeIR, nodeIdx int, fvals []float64) bool {
-	if nodeIdx < 0 || nodeIdx >= t.NumNodes {
+	if nodeIdx < 0 || nodeIdx >= t.NumNodes || nodeIdx >= len(t.SplitFeature) {
 		return false
 	}
 	feat := t.SplitFeature[nodeIdx]
-	if int(feat) >= len(fvals) {
+	if feat < 0 || int(feat) >= len(fvals) {
 		return false
 	}
-	fval := fvals[feat]
 	if isCategoricalNode(t, nodeIdx) {
-		return categoricalDecisionQ(t, nodeIdx, fval)
+		return tree.TreeDecision(t, nodeIdx, fvals)
 	}
-	return numericalDecisionQ(qf, treeIdx, t, nodeIdx, fval)
+	return numericalDecisionQ(qf, treeIdx, t, nodeIdx, fvals[feat])
 }
 
 func numericalDecisionQ(qf *QuantizedForest, treeIdx int, t *tree.TreeIR, nodeIdx int, fval float64) bool {
@@ -152,46 +198,14 @@ func numericalDecisionQ(qf *QuantizedForest, treeIdx int, t *tree.TreeIR, nodeId
 	th := t.SplitThreshold[nodeIdx]
 	if treeIdx < len(qf.Quantized) && nodeIdx < len(qf.Quantized[treeIdx]) && qf.Quantized[treeIdx][nodeIdx] {
 		feat := int(t.SplitFeature[nodeIdx])
-		if feat >= 0 && feat < len(qf.FeatureMin) {
+		if feat >= 0 && feat < len(qf.FeatureMin) && feat < len(qf.FeatureSpan) {
 			th = decodeThreshold(qf.QThreshold[treeIdx][nodeIdx], qf.FeatureMin[feat], qf.FeatureSpan[feat], qf.levels)
 		}
 	}
+	if t.SplitStrictLess {
+		return fval < th
+	}
 	return fval <= th
-}
-
-func categoricalDecisionQ(t *tree.TreeIR, nodeIdx int, fval float64) bool {
-	ifval := int32(fval)
-	if ifval < 0 {
-		return false
-	}
-	if math.IsNaN(fval) {
-		if nodeIdx < len(t.MissingNan) && t.MissingNan[nodeIdx] {
-			return false
-		}
-		ifval = 0
-	}
-	if nodeIdx < len(t.CatOneHot) && t.CatOneHot[nodeIdx] {
-		return int32(t.SplitThreshold[nodeIdx]) == ifval
-	}
-	if nodeIdx < len(t.CatSmall) && t.CatSmall[nodeIdx] {
-		return findInBitsetUint32(uint32(t.SplitThreshold[nodeIdx]), uint32(ifval))
-	}
-	catIdx := uint32(t.SplitThreshold[nodeIdx])
-	return findInCatBitset(t, catIdx, uint32(ifval))
-}
-
-func treeLeafScalarQ(t *tree.TreeIR, leafNode int32) float64 {
-	if leafNode >= 0 {
-		return 0
-	}
-	leafIdx := int(^leafNode)
-	if leafIdx < 0 || leafIdx >= len(t.LeafValue) {
-		return 0
-	}
-	if t.OutputDim > 1 {
-		return t.LeafValue[leafIdx*t.OutputDim]
-	}
-	return t.LeafValue[leafIdx]
 }
 
 func treeLeafVectorQ(t *tree.TreeIR, leafNode int32) []float64 {
@@ -233,41 +247,6 @@ func weightDrop(f *tree.ForestIR, treeIdx int) float64 {
 		return f.WeightDrop[treeIdx]
 	}
 	return 1.0
-}
-
-func forestTreeClassIndex(f *tree.ForestIR, treeIdx int) int {
-	if len(f.TreeInfo) > treeIdx {
-		return f.TreeInfo[treeIdx]
-	}
-	if f.NumOutputGroups <= 0 {
-		return 0
-	}
-	return treeIdx % f.NumOutputGroups
-}
-
-func scaleExceptBase(f *tree.ForestIR, out []float64, scale float64) {
-	for k := range out {
-		base := classBaseScore(f, k)
-		out[k] = base + (out[k]-base)*scale
-	}
-}
-
-func findInCatBitset(t *tree.TreeIR, catIdx uint32, pos uint32) bool {
-	i1 := pos / 32
-	idxS := t.CatBoundaries[catIdx]
-	idxE := t.CatBoundaries[catIdx+1]
-	if i1 >= (idxE - idxS) {
-		return false
-	}
-	i2 := pos % 32
-	return (t.CatThresholds[idxS+i1]>>i2)&1 > 0
-}
-
-func findInBitsetUint32(bits uint32, pos uint32) bool {
-	if pos >= 32 {
-		return false
-	}
-	return (bits>>pos)&1 > 0
 }
 
 func isZeroFval(fval float64) bool {

@@ -21,6 +21,9 @@ func (MAPE) Evaluate(yTrue, yPred []float64) (float64, error) {
 	var sum float64
 	var n int
 	for i := range yTrue {
+		if !isFiniteMetricVal(yTrue[i]) || !isFiniteMetricVal(yPred[i]) {
+			return 0, fmt.Errorf("mape: non-finite input at %d", i)
+		}
 		if yTrue[i] == 0 {
 			continue
 		}
@@ -47,6 +50,9 @@ func (RMSLE) Evaluate(yTrue, yPred []float64) (float64, error) {
 	}
 	var sum float64
 	for i := range yTrue {
+		if !isFiniteMetricVal(yTrue[i]) || !isFiniteMetricVal(yPred[i]) {
+			return 0, fmt.Errorf("rmsle: non-finite input at %d", i)
+		}
 		if yTrue[i] < 0 || yPred[i] < 0 {
 			return 0, fmt.Errorf("rmsle: negative value at %d", i)
 		}
@@ -66,7 +72,28 @@ type MError struct {
 func (m MError) Name() string         { return "merror" }
 func (m MError) HigherIsBetter() bool { return false }
 func (m MError) EvaluatePerGroup(yTrue, yPred []float64, groups []int) (float64, error) {
-	return EvaluatePerGroupSplit(m, yTrue, yPred, groups)
+	if len(groups) == 0 {
+		return m.Evaluate(yTrue, yPred)
+	}
+	if m.NumClass <= 0 {
+		return 0, fmt.Errorf("merror: invalid num class")
+	}
+	totalG, err := sumWeightedGroupsSafe(groups)
+	if err != nil || totalG != len(yTrue) || len(yPred) != len(yTrue)*m.NumClass {
+		return 0, fmt.Errorf("merror: per-group length mismatch")
+	}
+	var total float64
+	start := 0
+	for _, g := range groups {
+		end := start + g
+		v, err := m.Evaluate(yTrue[start:end], yPred[start*m.NumClass:end*m.NumClass])
+		if err != nil {
+			return 0, err
+		}
+		total += v
+		start = end
+	}
+	return total / float64(len(groups)), nil
 }
 func (m MError) Evaluate(yTrue, yPred []float64) (float64, error) {
 	if m.NumClass <= 0 {
@@ -78,12 +105,26 @@ func (m MError) Evaluate(yTrue, yPred []float64) (float64, error) {
 	}
 	wrong := 0
 	for i := 0; i < n; i++ {
+		if !isFiniteMetricVal(yTrue[i]) || math.Trunc(yTrue[i]) != yTrue[i] {
+			return 0, fmt.Errorf("merror: non-integer label at %d: %v", i, yTrue[i])
+		}
 		trueClass := int(yTrue[i])
+		if trueClass < 0 || trueClass >= m.NumClass {
+			return 0, fmt.Errorf("merror: invalid label %d", trueClass)
+		}
+		base := i * m.NumClass
+		if !isFiniteMetricVal(yPred[base]) {
+			return 0, fmt.Errorf("merror: non-finite prediction at %d", base)
+		}
 		predClass := 0
-		best := yPred[i*m.NumClass]
+		best := yPred[base]
 		for c := 1; c < m.NumClass; c++ {
-			if yPred[i*m.NumClass+c] > best {
-				best = yPred[i*m.NumClass+c]
+			v := yPred[base+c]
+			if !isFiniteMetricVal(v) {
+				return 0, fmt.Errorf("merror: non-finite prediction at %d", base+c)
+			}
+			if v > best {
+				best = v
 				predClass = c
 			}
 		}
@@ -158,6 +199,16 @@ func evalRanking(yTrue, yPred []float64, groups []int, k int, ndcg bool) (float6
 	return total / float64(len(groups)), nil
 }
 
+func rankGain(label float64) float64 {
+	if label <= 0 {
+		return 0
+	}
+	if label > 60 {
+		label = 60
+	}
+	return math.Exp2(label) - 1
+}
+
 func evalOneGroup(yTrue, yPred []float64, k int, ndcg bool) (float64, error) {
 	n := len(yTrue)
 	if k <= 0 || k > n {
@@ -169,21 +220,24 @@ func evalOneGroup(yTrue, yPred []float64, k int, ndcg bool) (float64, error) {
 	}
 	pairs := make([]pair, n)
 	for i := range yTrue {
+		if !isFiniteMetricVal(yTrue[i]) || !isFiniteMetricVal(yPred[i]) {
+			return 0, fmt.Errorf("ranking: non-finite input at %d", i)
+		}
 		pairs[i] = pair{yTrue[i], yPred[i]}
 	}
-	sort.Slice(pairs, func(i, j int) bool { return pairs[i].score > pairs[j].score })
+	sort.SliceStable(pairs, func(i, j int) bool { return pairs[i].score > pairs[j].score })
 
 	if ndcg {
 		dcg := 0.0
 		for i := 0; i < k; i++ {
-			dcg += (math.Pow(2, pairs[i].label) - 1) / math.Log2(float64(i)+2)
+			dcg += rankGain(pairs[i].label) / math.Log2(float64(i)+2)
 		}
 		sortedLabels := make([]float64, n)
 		copy(sortedLabels, yTrue)
-		sort.Slice(sortedLabels, func(i, j int) bool { return sortedLabels[i] > sortedLabels[j] })
+		sort.SliceStable(sortedLabels, func(i, j int) bool { return sortedLabels[i] > sortedLabels[j] })
 		idcg := 0.0
 		for i := 0; i < k; i++ {
-			idcg += (math.Pow(2, sortedLabels[i]) - 1) / math.Log2(float64(i)+2)
+			idcg += rankGain(sortedLabels[i]) / math.Log2(float64(i)+2)
 		}
 		if idcg == 0 {
 			return 0, nil
@@ -208,7 +262,11 @@ func evalOneGroup(yTrue, yPred []float64, k int, ndcg bool) (float64, error) {
 			precSum += float64(hits) / float64(i+1)
 		}
 	}
-	return precSum / float64(relevant), nil
+	denom := relevant
+	if k < denom {
+		denom = k
+	}
+	return precSum / float64(denom), nil
 }
 
 func sumInts(a []int) int {

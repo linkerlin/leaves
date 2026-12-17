@@ -3,12 +3,11 @@
 package eval
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
-	"os"
 	"sort"
 
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 	"github.com/linkerlin/leaves/v2/recsys"
 	"github.com/linkerlin/leaves/v2/recsys/contract"
 )
@@ -97,8 +96,11 @@ func RecallAtK(relevant map[string]map[string]bool, ranked map[string][]string, 
 		if len(list) < limit {
 			limit = len(list)
 		}
+		seen := make(map[string]bool, limit)
 		for i := 0; i < limit; i++ {
-			if rel[list[i]] {
+			it := list[i]
+			if !seen[it] && rel[it] {
+				seen[it] = true
 				hit++
 			}
 		}
@@ -114,23 +116,32 @@ func NDCGAtK(groups []RankGroup, k int) float64 {
 	}
 	sum := 0.0
 	for _, g := range groups {
-		dcg := 0.0
-		idcg := 0.0
-		hits := 0
+		totalPos := 0
+		for _, l := range g.Labels {
+			if l > 0 {
+				totalPos++
+			}
+		}
+		if totalPos == 0 {
+			continue
+		}
 		limit := k
 		if len(g.Labels) < limit {
 			limit = len(g.Labels)
 		}
+		dcg := 0.0
 		for i := 0; i < limit; i++ {
-			gain := 0.0
 			if g.Labels[i] > 0 {
-				gain = 1
-				hits++
+				dcg += 1 / math.Log2(float64(i)+2)
 			}
-			dcg += gain / math.Log2(float64(i)+2)
-			if i < hits { // 理想排列：正样本全排前
-				idcg += 1 / math.Log2(float64(i)+2)
-			}
+		}
+		idealLimit := totalPos
+		if limit < idealLimit {
+			idealLimit = limit
+		}
+		idcg := 0.0
+		for i := 0; i < idealLimit; i++ {
+			idcg += 1 / math.Log2(float64(i)+2)
 		}
 		if idcg > 0 {
 			sum += dcg / idcg
@@ -167,7 +178,11 @@ func MAPAtK(groups []RankGroup, k int) float64 {
 				precSum += float64(hit) / float64(i+1)
 			}
 		}
-		sum += precSum / float64(total)
+		denom := total
+		if k < denom {
+			denom = k
+		}
+		sum += precSum / float64(denom)
 	}
 	return sum / float64(len(groups))
 }
@@ -197,8 +212,10 @@ func Compute(cfg Config, in Inputs) *Report {
 	m["map_at_k"] = MAPAtK(in.Groups, cfg.NDCGK)
 	if in.DataEventCount > 0 {
 		m["data_leakage_rate"] = float64(in.DataLeakCount) / float64(in.DataEventCount)
+	} else if in.DataLeakCount > 0 {
+		m["data_leakage_rate"] = 1.0
 	} else {
-		m["data_leakage_rate"] = float64(in.DataLeakCount)
+		m["data_leakage_rate"] = 0.0
 	}
 
 	// 分层（cold vs returning）。
@@ -255,7 +272,11 @@ func DeckQuality(deals []recsys.DealRow, deckSize, maxSameTag, catalogSize int) 
 	overflowUsers := 0
 	fillSum := 0.0
 	for _, deck := range byUser {
-		fillSum += float64(len(deck)) / float64(deckSize)
+		ratio := float64(len(deck)) / float64(deckSize)
+		if ratio > 1.0 {
+			ratio = 1.0
+		}
+		fillSum += ratio
 		tagCnt := map[string]int{}
 		bad := false
 		for _, d := range deck {
@@ -294,9 +315,16 @@ func Gate(cfg Config, r *Report) {
 		case !ok:
 			gr.Status = contract.StatusBlock
 			gr.Reason = "metric_not_computed"
-		case th.Min != nil && v < *th.Min, th.Max != nil && v > *th.Max:
-			gr.Status = th.Level
-			gr.Reason = fmt.Sprintf("value %v outside [%v, %v]", v, deref(th.Min), deref(th.Max))
+		case math.IsNaN(v) || math.IsInf(v, 0):
+			gr.Status = contract.StatusBlock
+			gr.Reason = fmt.Sprintf("non_finite_metric:%v", v)
+		case (th.Min != nil && v < *th.Min) || (th.Max != nil && v > *th.Max):
+			lvl := th.Level
+			if lvl != contract.StatusWarn && lvl != contract.StatusBlock {
+				lvl = contract.StatusBlock
+			}
+			gr.Status = lvl
+			gr.Reason = fmt.Sprintf("value %v outside [%v, %v]", v, formatBound(th.Min, false), formatBound(th.Max, true))
 		}
 		r.Gates = append(r.Gates, gr)
 		if gr.Status == contract.StatusBlock {
@@ -307,8 +335,11 @@ func Gate(cfg Config, r *Report) {
 	}
 }
 
-func deref(p *float64) (v any) {
+func formatBound(p *float64, isMax bool) (v any) {
 	if p == nil {
+		if isMax {
+			return "+inf"
+		}
 		return "-inf"
 	}
 	return *p
@@ -323,11 +354,7 @@ func Evaluate(cfg Config, in Inputs) *Report {
 
 // WriteReport 写 evaluation.json。
 func WriteReport(path string, r *Report) error {
-	b, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return fmt.Errorf("eval: marshal: %w", err)
-	}
-	if err := os.WriteFile(path, b, 0o644); err != nil {
+	if err := fsatomic.WriteJSONAtomic(path, r, 0o644); err != nil {
 		return fmt.Errorf("eval: write %s: %w", path, err)
 	}
 	return nil
@@ -341,6 +368,9 @@ func RankViews(testSamples []recsys.Interaction, scored []recsys.ManifestRow) (
 ) {
 	relevant = map[string]map[string]bool{}
 	for _, s := range testSamples {
+		if s.Score <= 0 {
+			continue
+		}
 		if relevant[s.User] == nil {
 			relevant[s.User] = map[string]bool{}
 		}
@@ -351,9 +381,25 @@ func RankViews(testSamples []recsys.Interaction, scored []recsys.ManifestRow) (
 		byUser[r.User] = append(byUser[r.User], r)
 	}
 	ranked = map[string][]string{}
-	for u, rows := range byUser {
+	users := make([]string, 0, len(byUser))
+	for u := range byUser {
+		users = append(users, u)
+	}
+	sort.Strings(users)
+	for _, u := range users {
+		rows := byUser[u]
 		sorted := append([]recsys.ManifestRow(nil), rows...)
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Score > sorted[j].Score })
+		sort.Slice(sorted, func(i, j int) bool {
+			iNaN := math.IsNaN(sorted[i].Score)
+			jNaN := math.IsNaN(sorted[j].Score)
+			if iNaN != jNaN {
+				return !iNaN
+			}
+			if iNaN && jNaN || sorted[i].Score == sorted[j].Score {
+				return sorted[i].Item < sorted[j].Item
+			}
+			return sorted[i].Score > sorted[j].Score
+		})
 		list := make([]string, len(sorted))
 		labels := make([]float64, len(sorted))
 		for i, r := range sorted {

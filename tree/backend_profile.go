@@ -39,7 +39,7 @@ type ProfileResult struct {
 // 测量健全性守卫（GPU-O1，2026-08-22）：
 //   - 单后端计时带预算（默认 2s/后端）；超时该后端按不可用退出推荐——防 wgpu
 //     异常机器上 GPU 计时挂死整个进程。
-//   - NsPerOp 物理下限 1ns；低于下限视为计时器异常（曾实测 BornGPU ≈0ns），
+//   - NsPerOp 物理下限 1e-3 ns；低于下限视为计时器异常（曾实测 BornGPU ≈0ns），
 //     同样按不可用处理。
 func ProfileBackend(caps ModelCaps, vals []float64, nrows, ncols, iters int) ProfileResult {
 	res := ProfileBackendWithBudget(caps, vals, nrows, ncols, iters, DefaultProfileBudget)
@@ -74,6 +74,7 @@ func ProfileBackendWithBudget(caps ModelCaps, vals []float64, nrows, ncols, iter
 
 	// Native（始终可用）
 	ne := NewNativeEngine(caps.Forest, transform, outType, groups)
+	defer ne.Close()
 	if ns, ok, err := timePredictDenseBounded(ne, vals, nrows, ncols, groups, 0, iters, budgetNs); err == nil && ok {
 		res.Native = BackendTiming{Backend: BackendNative, NsPerOp: ns, Ok: true}
 	}
@@ -84,15 +85,19 @@ func ProfileBackendWithBudget(caps ModelCaps, vals []float64, nrows, ncols, iter
 			if ns, ok, err := timePredictDenseBounded(be, vals, nrows, ncols, groups, 0, iters, budgetNs); err == nil && ok {
 				res.BornCPU = BackendTiming{Backend: BackendBornCPU, NsPerOp: ns, Ok: true}
 			}
+			_ = be.Close()
 		}
 	}
 
 	// BornGPU（Windows + WebGPU 可用；experimental——计时异常环境会被预算/下限守卫拦截）
 	if BornSupports(caps.Forest, BackendBornGPU) {
-		if be, err := NewBornEngine(caps.Forest, transform, outType, groups, &BornConfig{UseGPU: true}); err == nil && be.BornUsingGPU() {
-			if ns, ok, err := timePredictDenseBounded(be, vals, nrows, ncols, groups, 0, iters, budgetNs); err == nil && ok {
-				res.BornGPU = BackendTiming{Backend: BackendBornGPU, NsPerOp: ns, Ok: true}
+		if be, err := NewBornEngine(caps.Forest, transform, outType, groups, &BornConfig{UseGPU: true}); err == nil {
+			if be.BornUsingGPU() {
+				if ns, ok, err := timePredictDenseBounded(be, vals, nrows, ncols, groups, 0, iters, budgetNs); err == nil && ok {
+					res.BornGPU = BackendTiming{Backend: BackendBornGPU, NsPerOp: ns, Ok: true}
+				}
 			}
+			_ = be.Close()
 		}
 	}
 
@@ -150,10 +155,19 @@ func pickFastest(timings ...BackendTiming) (pick Backend, rule, reason string) {
 	if !best.Ok {
 		return BackendNative, "profile_none_ok", "no backend profiled ok → Native"
 	}
+	var nNs, cNs, gNs float64
+	if len(timings) > 0 {
+		nNs = timings[0].NsPerOp
+	}
+	if len(timings) > 1 {
+		cNs = timings[1].NsPerOp
+	}
+	if len(timings) > 2 {
+		gNs = timings[2].NsPerOp
+	}
 	rule = "profile_" + BackendName(best.Backend)
 	reason = fmt.Sprintf("profiling: %s fastest at %.0f ns/op (native=%.0f born_cpu=%.0f born_gpu=%.0f)",
-		BackendName(best.Backend), best.NsPerOp,
-		timings[0].NsPerOp, timings[1].NsPerOp, timings[2].NsPerOp)
+		BackendName(best.Backend), best.NsPerOp, nNs, cNs, gNs)
 	return best.Backend, rule, reason
 }
 
@@ -161,10 +175,21 @@ func pickFastest(timings ...BackendTiming) (pick Backend, rule, reason string) {
 //
 // LEAVES_BACKEND_PROFILE=1|on|true 时，SelectBackendExplained 在决策表之前
 // 以合成批量样本实测各后端 ns/op，选最快（Rule=profile_*，Reason 携带数字）。
-// 结果按 (batch, nfeatures, 森林规模) 形状类缓存在进程内——profiling 只发生
+// 结果按 (batch, nfeatures, 森林规模, maxDepth, hasGPU) 形状类缓存在进程内——profiling 只发生
 // 一次/形状类，不重复付首调用延迟。默认（未设 env）决策表 2.0 行为不变。
 
-var profileCache sync.Map // string → BackendDecision
+const maxProfileCacheEntries = 256
+
+var (
+	profileCacheMu sync.Mutex
+	profileCache   = map[string]BackendDecision{}
+	profileFlight  = map[string]*profileCall{}
+)
+
+type profileCall struct {
+	done chan struct{}
+	dec  BackendDecision
+}
 
 func backendProfilingEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("LEAVES_BACKEND_PROFILE"))) {
@@ -174,7 +199,7 @@ func backendProfilingEnabled() bool {
 	return false
 }
 
-// profileCacheKey 形状类键：批量档、特征数、森林规模（trees/nodes）。
+// profileCacheKey 形状类键：批量档、特征数、森林规模（trees/nodes/maxDepth）与 GPU 意图。
 func profileCacheKey(caps ModelCaps, hint WorkloadHint) string {
 	batch := hint.BatchSize
 	if batch <= 0 {
@@ -182,22 +207,41 @@ func profileCacheKey(caps ModelCaps, hint WorkloadHint) string {
 	}
 	f := caps.Forest
 	nodes := 0
+	maxDepth := 0
 	for i := range f.Trees {
 		nodes += f.Trees[i].NumNodes
+		if f.Trees[i].MaxDepth > maxDepth {
+			maxDepth = f.Trees[i].MaxDepth
+		}
 	}
-	return fmt.Sprintf("b=%d,f=%d,t=%d,n=%d", batch, f.NumFeatures, len(f.Trees), nodes)
+	gpuFlag := 0
+	if hint.HasGPU {
+		gpuFlag = 1
+	}
+	return fmt.Sprintf("b=%d,f=%d,t=%d,n=%d,d=%d,g=%d", batch, f.NumFeatures, len(f.Trees), nodes, maxDepth, gpuFlag)
 }
 
-// profiledDecision 查缓存或跑一次 ProfileBackend（合成确定性样本）。
+// profiledDecision 查缓存或跑一次 ProfileBackend（合成确定性样本，并发同键合并执行）。
 // 整体带 goroutine 超时防护（GPU-O1）：wgpu 异常机器上 BornGPU 可能真挂起
 // （预算守卫只能在轮间检查，无法中断死等）——超时按无 BornGPU 处理，绝不挂死选型。
 func profiledDecision(caps ModelCaps, hint WorkloadHint) BackendDecision {
 	key := profileCacheKey(caps, hint)
-	if d, ok := profileCache.Load(key); ok {
-		dec := d.(BackendDecision)
+	profileCacheMu.Lock()
+	if dec, ok := profileCache[key]; ok {
+		profileCacheMu.Unlock()
 		dec.Reason += "（profile 缓存命中）"
 		return dec
 	}
+	if call, inflight := profileFlight[key]; inflight {
+		profileCacheMu.Unlock()
+		<-call.done
+		dec := call.dec
+		dec.Reason += "（profile 缓存命中）"
+		return dec
+	}
+	call := &profileCall{done: make(chan struct{})}
+	profileFlight[key] = call
+	profileCacheMu.Unlock()
 
 	f := caps.Forest
 	nrows := hint.BatchSize
@@ -222,7 +266,16 @@ func profiledDecision(caps ModelCaps, hint WorkloadHint) BackendDecision {
 	dec := BackendDecision{Backend: pick, Rule: rule,
 		Reason: reason + "（LEAVES_BACKEND_PROFILE=1 实测；合成样本 rows=" + strconv.Itoa(nrows) + "）"}
 
-	profileCache.Store(key, dec)
+	profileCacheMu.Lock()
+	if len(profileCache) >= maxProfileCacheEntries {
+		// 有界缓存淘汰：清空旧条目防止动态 batch 造成内存无限增长
+		profileCache = make(map[string]BackendDecision, maxProfileCacheEntries/2)
+	}
+	profileCache[key] = dec
+	call.dec = dec
+	delete(profileFlight, key)
+	close(call.done)
+	profileCacheMu.Unlock()
 	return dec
 }
 

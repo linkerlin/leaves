@@ -35,8 +35,11 @@ func QuantizeForest(f *tree.ForestIR, cfg Config) (*QuantizedForest, error) {
 		return nil, fmt.Errorf("quantize: nil forest")
 	}
 	levels := cfg.Levels
-	if levels <= 0 {
+	if levels == 0 {
 		levels = Levels
+	}
+	if levels < 1 || levels > Levels {
+		return nil, fmt.Errorf("quantize: levels %d out of range [1, %d]", levels, Levels)
 	}
 	nFeat := f.NumFeatures
 	if nFeat <= 0 {
@@ -44,10 +47,7 @@ func QuantizeForest(f *tree.ForestIR, cfg Config) (*QuantizedForest, error) {
 	}
 	minV := make([]float64, nFeat)
 	maxV := make([]float64, nFeat)
-	for i := range minV {
-		minV[i] = math.MaxFloat64
-		maxV[i] = -math.MaxFloat64
-	}
+	seen := make([]bool, nFeat)
 	for ti := range f.Trees {
 		t := &f.Trees[ti]
 		for ni := 0; ni < t.NumNodes; ni++ {
@@ -59,6 +59,15 @@ func QuantizeForest(f *tree.ForestIR, cfg Config) (*QuantizedForest, error) {
 				continue
 			}
 			th := t.SplitThreshold[ni]
+			if math.IsNaN(th) || math.IsInf(th, 0) {
+				continue
+			}
+			if !seen[feat] {
+				minV[feat] = th
+				maxV[feat] = th
+				seen[feat] = true
+				continue
+			}
 			if th < minV[feat] {
 				minV[feat] = th
 			}
@@ -69,8 +78,11 @@ func QuantizeForest(f *tree.ForestIR, cfg Config) (*QuantizedForest, error) {
 	}
 	span := make([]float64, nFeat)
 	for i := range span {
-		if maxV[i] >= minV[i] {
-			span[i] = maxV[i] - minV[i]
+		if seen[i] && maxV[i] > minV[i] {
+			diff := maxV[i] - minV[i]
+			if !math.IsNaN(diff) && !math.IsInf(diff, 0) && diff > 0 {
+				span[i] = diff
+			}
 		}
 	}
 
@@ -94,7 +106,15 @@ func QuantizeForest(f *tree.ForestIR, cfg Config) (*QuantizedForest, error) {
 			if feat < 0 || feat >= nFeat {
 				continue
 			}
-			q := encodeThreshold(t.SplitThreshold[ni], minV[feat], span[feat], levels)
+			th := t.SplitThreshold[ni]
+			if math.IsNaN(th) || math.IsInf(th, 0) {
+				continue
+			}
+			// Keep float64 threshold unquantized when span overflowed to +Inf (or range collapsed to 0 with disparate min/max).
+			if maxV[feat] > minV[feat] && (span[feat] <= 0 || math.IsNaN(span[feat]) || math.IsInf(span[feat], 0)) {
+				continue
+			}
+			q := encodeThreshold(th, minV[feat], span[feat], levels)
 			qf.QThreshold[ti][ni] = q
 			qf.Quantized[ti][ni] = true
 		}
@@ -103,10 +123,21 @@ func QuantizeForest(f *tree.ForestIR, cfg Config) (*QuantizedForest, error) {
 }
 
 func encodeThreshold(th, min, span float64, levels int) int8 {
-	if span <= 0 {
+	if span <= 0 || math.IsNaN(span) || math.IsInf(span, 0) ||
+		math.IsNaN(th) || math.IsInf(th, 0) || math.IsNaN(min) || math.IsInf(min, 0) {
 		return 0
 	}
-	q := int(math.Round((th - min) / span * float64(levels)))
+	diff := th - min
+	var ratio float64
+	if math.IsInf(diff, 0) || math.IsNaN(diff) {
+		ratio = th/span - min/span
+	} else {
+		ratio = diff / span
+	}
+	if math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		return 0
+	}
+	q := int(math.Round(ratio * float64(levels)))
 	if q < 0 {
 		q = 0
 	}
@@ -120,7 +151,14 @@ func decodeThreshold(q int8, min, span float64, levels int) float64 {
 	if levels <= 0 {
 		levels = Levels
 	}
-	return min + float64(q)/float64(levels)*span
+	if span <= 0 || math.IsNaN(span) || math.IsInf(span, 0) || math.IsNaN(min) || math.IsInf(min, 0) {
+		return min
+	}
+	v := min + float64(q)/float64(levels)*span
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return min
+	}
+	return v
 }
 
 func isCategoricalNode(t *tree.TreeIR, nodeIdx int) bool {
@@ -148,6 +186,17 @@ func cloneForest(f *tree.ForestIR) *tree.ForestIR {
 	if f.WeightDrop != nil {
 		out.WeightDrop = append([]float64(nil), f.WeightDrop...)
 	}
+	if f.XGBCatsRaw != nil {
+		out.XGBCatsRaw = append([]byte(nil), f.XGBCatsRaw...)
+	}
+	if f.XGBTreesRaw != nil {
+		out.XGBTreesRaw = make([][]byte, len(f.XGBTreesRaw))
+		for i, raw := range f.XGBTreesRaw {
+			if raw != nil {
+				out.XGBTreesRaw[i] = append([]byte(nil), raw...)
+			}
+		}
+	}
 	return &out
 }
 
@@ -166,6 +215,9 @@ func cloneTree(t *tree.TreeIR) tree.TreeIR {
 	out.CatSmall = append([]bool(nil), t.CatSmall...)
 	out.CatBoundaries = append([]uint32(nil), t.CatBoundaries...)
 	out.CatThresholds = append([]uint32(nil), t.CatThresholds...)
+	out.SplitGain = append([]float64(nil), t.SplitGain...)
+	out.SumHess = append([]float64(nil), t.SumHess...)
+	out.LeafSumHess = append([]float64(nil), t.LeafSumHess...)
 	return out
 }
 
@@ -239,15 +291,14 @@ func (e *Engine) Name() string          { return e.qf.Forest.Name + ".quantized"
 func (e *Engine) Close() error          { return nil }
 
 func (e *Engine) PredictSingle(fvals []float64, nEstimators int) float64 {
-	if e.NOutputGroups() != 1 {
+	if e.NOutputGroups() != 1 || e.NFeatures() > len(fvals) {
 		return 0
 	}
-	if e.NFeatures() > len(fvals) {
+	var out [1]float64
+	if err := e.Predict(fvals, nEstimators, out[:]); err != nil {
 		return 0
 	}
-	ret := [1]float64{forestMarginsQ(e.qf, fvals, nEstimators)[0]}
-	e.applyTransform(ret[:], ret[:], 0)
-	return ret[0]
+	return out[0]
 }
 
 func (e *Engine) Predict(fvals []float64, nEstimators int, predictions []float64) error {
@@ -257,60 +308,131 @@ func (e *Engine) Predict(fvals []float64, nEstimators int, predictions []float64
 	if e.NFeatures() > len(fvals) {
 		return fmt.Errorf("quantize: feature count mismatch")
 	}
-	m := forestMarginsQ(e.qf, fvals, nEstimators)
-	copy(predictions, m)
-	e.applyTransform(predictions, predictions, 0)
+	var stackRaw [16]float64
+	var m []float64
+	if e.nRawGroups <= len(stackRaw) {
+		m = stackRaw[:e.nRawGroups]
+	} else {
+		m = make([]float64, e.nRawGroups)
+	}
+	forestMarginsQInto(e.qf, fvals, nEstimators, m)
+	if e.nRawGroups == e.nOutputGroups {
+		copy(predictions, m)
+		return e.applyTransform(predictions[:e.nRawGroups], predictions, 0)
+	}
+	if e.transform != nil && e.outputType != tree.TransformRaw {
+		return e.applyTransform(m, predictions, 0)
+	}
+	copy(predictions, m[:e.nOutputGroups])
 	return nil
 }
 
 func (e *Engine) PredictDense(vals []float64, nrows, ncols int, predictions []float64, nEstimators int) error {
-	if len(predictions) < e.NOutputGroups()*nrows {
-		return fmt.Errorf("quantize: predictions too short")
+	if nrows < 0 {
+		return fmt.Errorf("quantize: invalid nrows %d", nrows)
 	}
-	if ncols == 0 || e.NFeatures() > ncols {
+	if ncols <= 0 || e.NFeatures() > ncols {
 		return fmt.Errorf("quantize: column count mismatch")
 	}
+	if len(vals) < nrows*ncols {
+		return fmt.Errorf("quantize: vals slice too short")
+	}
 	g := e.NOutputGroups()
+	if len(predictions) < g*nrows {
+		return fmt.Errorf("quantize: predictions too short")
+	}
+	if nrows == 0 {
+		return nil
+	}
+	var stackRaw [16]float64
+	var rawBuf []float64
+	if e.nRawGroups <= len(stackRaw) {
+		rawBuf = stackRaw[:e.nRawGroups]
+	} else {
+		rawBuf = make([]float64, e.nRawGroups)
+	}
 	for i := 0; i < nrows; i++ {
 		fvals := vals[i*ncols : (i+1)*ncols]
-		m := forestMarginsQ(e.qf, fvals, nEstimators)
 		off := i * g
-		copy(predictions[off:off+g], m)
-	}
-	if e.transform != nil && e.outputType != tree.TransformRaw {
-		for i := 0; i < nrows; i++ {
-			off := i * g
-			e.applyTransform(predictions[off:off+g], predictions, off)
+		if e.nRawGroups == g {
+			forestMarginsQInto(e.qf, fvals, nEstimators, predictions[off:off+g])
+			if err := e.applyTransform(predictions[off:off+g], predictions, off); err != nil {
+				return err
+			}
+			continue
+		}
+		forestMarginsQInto(e.qf, fvals, nEstimators, rawBuf)
+		if e.transform != nil && e.outputType != tree.TransformRaw {
+			if err := e.applyTransform(rawBuf, predictions, off); err != nil {
+				return err
+			}
+		} else {
+			copy(predictions[off:off+g], rawBuf[:g])
 		}
 	}
 	return nil
 }
 
 func (e *Engine) PredictCSR(indptr, cols []int, vals []float64, predictions []float64, nEstimators int) error {
+	if len(indptr) == 0 {
+		return fmt.Errorf("quantize: empty csr indptr")
+	}
+	if len(cols) != len(vals) {
+		return fmt.Errorf("quantize: csr cols/vals length mismatch")
+	}
 	nrows := len(indptr) - 1
-	if len(predictions) < e.NOutputGroups()*nrows {
+	g := e.NOutputGroups()
+	if len(predictions) < g*nrows {
 		return fmt.Errorf("quantize: predictions too short")
 	}
+	prev := 0
+	for i := 0; i <= nrows; i++ {
+		if indptr[i] < prev || indptr[i] < 0 || indptr[i] > len(cols) {
+			return fmt.Errorf("quantize: invalid csr indptr[%d]=%d", i, indptr[i])
+		}
+		prev = indptr[i]
+	}
 	fvals := make([]float64, e.NFeatures())
-	g := e.NOutputGroups()
+	useNaN := !e.qf.Forest.SparseMissingZero
+	var stackRaw [16]float64
+	var rawBuf []float64
+	if e.nRawGroups <= len(stackRaw) {
+		rawBuf = stackRaw[:e.nRawGroups]
+	} else {
+		rawBuf = make([]float64, e.nRawGroups)
+	}
 	for i := 0; i < nrows; i++ {
 		for j := range fvals {
-			fvals[j] = math.NaN()
+			if useNaN {
+				fvals[j] = math.NaN()
+			} else {
+				fvals[j] = 0
+			}
 		}
 		for j := indptr[i]; j < indptr[i+1]; j++ {
 			c := cols[j]
-			if c >= 0 && c < len(fvals) {
+			if c < 0 {
+				return fmt.Errorf("quantize: negative csr column %d", c)
+			}
+			if c < len(fvals) {
 				fvals[c] = vals[j]
 			}
 		}
-		m := forestMarginsQ(e.qf, fvals, nEstimators)
 		off := i * g
-		copy(predictions[off:off+g], m)
-	}
-	if e.transform != nil && e.outputType != tree.TransformRaw {
-		for i := 0; i < nrows; i++ {
-			off := i * g
-			e.applyTransform(predictions[off:off+g], predictions, off)
+		if e.nRawGroups == g {
+			forestMarginsQInto(e.qf, fvals, nEstimators, predictions[off:off+g])
+			if err := e.applyTransform(predictions[off:off+g], predictions, off); err != nil {
+				return err
+			}
+			continue
+		}
+		forestMarginsQInto(e.qf, fvals, nEstimators, rawBuf)
+		if e.transform != nil && e.outputType != tree.TransformRaw {
+			if err := e.applyTransform(rawBuf, predictions, off); err != nil {
+				return err
+			}
+		} else {
+			copy(predictions[off:off+g], rawBuf[:g])
 		}
 	}
 	return nil
@@ -324,9 +446,9 @@ func (e *Engine) PredictLeafIndicesCSR(indptr, cols []int, vals []float64, predi
 	return fmt.Errorf("quantize: leaf indices not implemented")
 }
 
-func (e *Engine) applyTransform(raw, output []float64, start int) {
+func (e *Engine) applyTransform(raw, output []float64, start int) error {
 	if e.transform == nil || e.outputType == tree.TransformRaw {
-		return
+		return nil
 	}
-	_ = e.transform(raw, output, start)
+	return e.transform(raw, output, start)
 }

@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"fmt"
 	"math"
 )
 
@@ -42,9 +43,6 @@ func BuildTreeIR(
 
 	// 计算深度
 	t.MaxDepth = computeTreeDepth(nodes)
-
-	// 收集所有叶子值
-	t.LeafValue = make([]float64, 0, nNodes+1)
 
 	for i, node := range nodes {
 		t.SplitFeature[i] = int32(node.Feature)
@@ -113,23 +111,25 @@ func computeTreeDepth(nodes []LgNodeData) int {
 		index uint32
 		depth int
 	}
+	visited := make([]bool, len(nodes))
 	queue := []queueItem{{index: 0, depth: 1}}
 	maxDepth := 0
 	for len(queue) > 0 {
 		item := queue[0]
 		queue = queue[1:]
+		idx := item.index
+		if int(idx) >= len(nodes) || visited[idx] {
+			continue
+		}
+		visited[idx] = true
 		if item.depth > maxDepth {
 			maxDepth = item.depth
 		}
-		idx := item.index
-		if int(idx) >= len(nodes) {
-			continue
-		}
 		node := nodes[idx]
-		if node.Flags&flagLeftLeaf == 0 && node.Left < uint32(len(nodes)) {
+		if node.Flags&flagLeftLeaf == 0 && node.Left < uint32(len(nodes)) && !visited[node.Left] {
 			queue = append(queue, queueItem{index: node.Left, depth: item.depth + 1})
 		}
-		if node.Flags&flagRightLeaf == 0 && node.Right < uint32(len(nodes)) {
+		if node.Flags&flagRightLeaf == 0 && node.Right < uint32(len(nodes)) && !visited[node.Right] {
 			queue = append(queue, queueItem{index: node.Right, depth: item.depth + 1})
 		}
 	}
@@ -149,15 +149,46 @@ func PredictDenseWithEngine(
 	nEstimators int,
 	nThreads int,
 ) error {
-	// 小 batch 或单线程直接调用
+	if engine == nil {
+		return fmt.Errorf("tree: nil engine")
+	}
 	if nrows <= BatchSize || nThreads <= 1 {
 		return engine.PredictDense(vals, nrows, ncols, predictions, nEstimators)
 	}
-	// 多线程：分批次并发调用（简化版，由上层调用方控制线程池）
-	return engine.PredictDense(vals, nrows, ncols, predictions, nEstimators)
+	if nrows < 0 || ncols <= 0 || len(vals) < nrows*ncols {
+		return fmt.Errorf("tree: invalid dense matrix shape")
+	}
+	g := engine.NOutputGroups()
+	if len(predictions) < g*nrows {
+		return fmt.Errorf("tree: predictions slice too short")
+	}
+	if nThreads > nrows {
+		nThreads = nrows
+	}
+	chunk := (nrows + nThreads - 1) / nThreads
+	errCh := make(chan error, nThreads)
+	var active int
+	for start := 0; start < nrows; start += chunk {
+		end := start + chunk
+		if end > nrows {
+			end = nrows
+		}
+		active++
+		s, e := start, end
+		go func() {
+			errCh <- engine.PredictDense(vals[s*ncols:e*ncols], e-s, ncols, predictions[s*g:e*g], nEstimators)
+		}()
+	}
+	var firstErr error
+	for i := 0; i < active; i++ {
+		if err := <-errCh; err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
-// PredictCSRWithEngine 使用 Engine 在 CSR 稀疏矩阵上做批量预测，含多线程支持。
+// PredictCSRWithEngine 使用 Engine 在 CSR 稀疏矩阵上做批量预测。
 func PredictCSRWithEngine(
 	engine Engine,
 	indptr []int, cols []int, vals []float64,
@@ -165,10 +196,10 @@ func PredictCSRWithEngine(
 	nEstimators int,
 	nThreads int,
 ) error {
-	nRows := len(indptr) - 1
-	if nRows <= BatchSize || nThreads <= 1 {
-		return engine.PredictCSR(indptr, cols, vals, predictions, nEstimators)
+	if engine == nil {
+		return fmt.Errorf("tree: nil engine")
 	}
+	_ = nThreads
 	return engine.PredictCSR(indptr, cols, vals, predictions, nEstimators)
 }
 
@@ -190,11 +221,20 @@ func ApplyTransformLogistic(rawPredictions []float64, outputPredictions []float6
 	return nil
 }
 
-// ApplyTransformSoftmax Softmax 变换。
+// ApplyTransformSoftmax Softmax 变换（max-shift 数值稳定版）。
 func ApplyTransformSoftmax(rawPredictions []float64, outputPredictions []float64, startIndex int) error {
+	if len(rawPredictions) == 0 {
+		return nil
+	}
+	maxV := rawPredictions[0]
+	for _, v := range rawPredictions[1:] {
+		if v > maxV {
+			maxV = v
+		}
+	}
 	sum := 0.0
 	for i, v := range rawPredictions {
-		exp := math.Exp(v)
+		exp := math.Exp(v - maxV)
 		outputPredictions[startIndex+i] = exp
 		sum += exp
 	}

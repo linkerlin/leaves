@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -218,5 +219,30 @@ func TestEvidenceValidation(t *testing.T) {
 	ev.Gates[0].Status = "maybe"
 	if err := ValidateEvidence(&ev); err == nil {
 		t.Fatal("want unknown gate status to fail")
+	}
+	ev.Gates[0].Status = StatusOK
+	ev.OfflineMetrics["ndcg@10"] = math.NaN()
+	if err := ValidateEvidence(&ev); err == nil {
+		t.Fatal("want NaN offline metric rejected")
+	}
+	ev.OfflineMetrics["ndcg@10"] = 0.5
+	ev.OnlineMetrics = map[string]float64{"ctr": math.Inf(1)}
+	if err := ValidateEvidence(&ev); err == nil {
+		t.Fatal("want Inf online metric rejected")
+	}
+	ev.OnlineMetrics = nil
+	ev.ApprovedBy = "alice@example.com"
+	if err := ValidateEvidence(&ev); err == nil {
+		t.Fatal("want raw email ApprovedBy rejected")
+	}
+
+	dBad := DecisionEvent{
+		DecisionID: "d bad", RequestID: "r1", OccurredAt: utc("2026-08-20T00:00:00Z"),
+		ModelVersion: "m-1", FeatureSchemaHash: strings.Repeat("b", 64),
+		CandidateSetID: "cs-1", PolicyVersion: "p-1",
+		Items: []DecisionItem{{ItemID: "i1", Rank: 1, Reason: ReasonOK}},
+	}
+	if err := ValidateDecision(&dBad); err == nil {
+		t.Fatal("want invalid DecisionID rejected by checkAnonID")
 	}
 }

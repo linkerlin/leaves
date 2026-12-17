@@ -2,6 +2,8 @@ package objective
 
 import (
 	"math"
+
+	"github.com/linkerlin/leaves/v2/util"
 )
 
 // Multiclass 多分类目标（multi:softmax / multi:softprob）。
@@ -35,9 +37,16 @@ func (m Multiclass) InitialPred(labels []float64, weights []float64) float64 {
 // GradHessVec 写入 grad/hess 切片（长度 = NumClass）。
 func (m Multiclass) GradHessVec(pred []float64, label float64, weight float64, grad, hess []float64) {
 	k := m.Classes()
+	if weight <= 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
+		for c := 0; c < k && c < len(grad) && c < len(hess); c++ {
+			grad[c] = 0
+			hess[c] = 0
+		}
+		return
+	}
 	probs := softmax(pred, k)
 	cls := int(label)
-	if cls < 0 || cls >= k {
+	if math.IsNaN(label) || math.IsInf(label, 0) || cls < 0 || cls >= k {
 		cls = 0
 	}
 	for c := 0; c < k; c++ {
@@ -48,7 +57,7 @@ func (m Multiclass) GradHessVec(pred []float64, label float64, weight float64, g
 		p := probs[c]
 		grad[c] = (p - y) * weight
 		h := 2 * p * (1 - p) * weight
-		if h < 1e-16 {
+		if math.IsNaN(h) || math.IsInf(h, 0) || h < 1e-16 {
 			h = 1e-16
 		}
 		hess[c] = h
@@ -68,28 +77,13 @@ func (m Multiclass) InitialPredVec(labels []float64, weights []float64) []float6
 
 func softmax(pred []float64, k int) []float64 {
 	out := make([]float64, k)
-	maxV := pred[0]
-	for c := 1; c < k; c++ {
-		if c < len(pred) && pred[c] > maxV {
-			maxV = pred[c]
-		}
+	if len(pred) >= k {
+		util.SoftmaxFloat64Slice(pred[:k], out, 0)
+		return out
 	}
-	sum := 0.0
-	for c := 0; c < k; c++ {
-		v := 0.0
-		if c < len(pred) {
-			v = pred[c]
-		}
-		e := math.Exp(v - maxV)
-		out[c] = e
-		sum += e
-	}
-	if sum > 0 {
-		inv := 1 / sum
-		for c := range out {
-			out[c] *= inv
-		}
-	}
+	padded := make([]float64, k)
+	copy(padded, pred)
+	util.SoftmaxFloat64Slice(padded, out, 0)
 	return out
 }
 
@@ -98,12 +92,29 @@ type Gamma struct{}
 
 func (Gamma) Name() string { return "reg:gamma" }
 
+func clampExpArg(x float64) float64 {
+	if math.IsNaN(x) {
+		return 0
+	}
+	const maxExpArg = 30.0
+	if x > maxExpArg {
+		return maxExpArg
+	}
+	if x < -maxExpArg {
+		return -maxExpArg
+	}
+	return x
+}
+
 func (Gamma) GradHess(pred, label, weight float64) (float64, float64) {
+	if weight <= 0 {
+		return 0, 0
+	}
 	if label <= 0 {
 		label = 1e-16
 	}
 	w := weight
-	mu := math.Exp(pred)
+	mu := math.Exp(clampExpArg(pred))
 	g := (1 - label/math.Max(mu, 1e-16)) * w
 	h := label / math.Max(mu, 1e-16) * w
 	if h < 1e-16 {
@@ -126,8 +137,11 @@ type Poisson struct{}
 func (Poisson) Name() string { return "count:poisson" }
 
 func (Poisson) GradHess(pred, label, weight float64) (float64, float64) {
+	if weight <= 0 {
+		return 0, 0
+	}
 	w := weight
-	mu := math.Exp(pred)
+	mu := math.Exp(clampExpArg(pred))
 	g := (mu - label) * w
 	h := math.Max(mu, 1e-16) * w
 	return g, h

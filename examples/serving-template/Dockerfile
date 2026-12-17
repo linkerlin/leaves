@@ -1,19 +1,23 @@
-# 多阶段构建：独立部署用。复制本目录为独立仓库后按需改 base 镜像。
-FROM golang:1.26-bookworm AS build
+# 多阶段确定性构建：独立部署用。复制本目录为独立仓库后按需改 base 镜像。
+ARG GO_VERSION=1.26
+FROM golang:${GO_VERSION}-bookworm AS build
 WORKDIR /src
-COPY go.mod go.sum* ./
-# monorepo 开发时需一并复制 leaves 源码；独立仓则只有本模块
+COPY go.mod go.sum ./
+# 独立仓去掉 replace 后取消下行注释以利用构建缓存：
+# RUN go mod download
 COPY . .
-# 独立仓：去掉 replace 后 go mod download
-RUN go mod download 2>/dev/null || true
-RUN CGO_ENABLED=0 go build -o /out/leaves-serving .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/leaves-serving .
 
 FROM gcr.io/distroless/static-debian12:nonroot
-WORKDIR /
-COPY --from=build /out/leaves-serving /leaves-serving
-# 运行时挂载模型到 /models
-ENV LEAVES_HTTP_ADDR=:8080
-ENV LEAVES_MODEL=/models/model.leaves.json
-EXPOSE 8080
 USER nonroot:nonroot
+COPY --from=build /out/leaves-serving /leaves-serving
+EXPOSE 8080
+ENV LEAVES_HTTP_ADDR=:8080 \
+    LEAVES_MAX_BATCH=4096 \
+    LEAVES_MAX_BODY_BYTES=4194304 \
+    LEAVES_READ_HEADER_TIMEOUT=5s \
+    LEAVES_READ_TIMEOUT=10s \
+    LEAVES_WRITE_TIMEOUT=30s \
+    LEAVES_IDLE_TIMEOUT=60s \
+    LEAVES_SHUTDOWN_GRACE=10s
 ENTRYPOINT ["/leaves-serving"]

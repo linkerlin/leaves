@@ -8,16 +8,17 @@ import (
 	"github.com/born-ml/born/tensor"
 )
 
-// treeNeedsBornWalk 含 CatSmall / full bitset 分类时须走标量 walkTree。
+// treeNeedsBornWalk 含任何分类分裂或 XGBCatRight 时走标量 walkTree（保证与 NativeEngine 100% parity）。
 func treeNeedsBornWalk(t *TreeIR) bool {
 	if t == nil {
 		return true
 	}
+	if t.XGBCatRight {
+		return true
+	}
 	for i := 0; i < t.NumNodes; i++ {
 		if i < len(t.IsCategorical) && t.IsCategorical[i] {
-			if i >= len(t.CatOneHot) || !t.CatOneHot[i] {
-				return true
-			}
+			return true
 		}
 	}
 	return false
@@ -47,6 +48,9 @@ func walkTreeBatch[B tensor.Backend](b B, features *tensor.Tensor[float64, B], t
 	isCat := bornBoolSliceToF64(b, t.IsCategorical, t.NumNodes)
 
 	depthLimit := t.MaxDepth
+	if depthLimit < t.NumNodes {
+		depthLimit = t.NumNodes
+	}
 	if depthLimit <= 0 {
 		depthLimit = 64
 	}
@@ -68,7 +72,7 @@ func walkTreeBatch[B tensor.Backend](b B, features *tensor.Tensor[float64, B], t
 		mNan := missingNan.Gather(0, active)
 		catN := isCat.Gather(0, active)
 
-		goLeft := bornBatchGoLeft(featVal, thr, dLeft, mZero, mNan, catN, batch)
+		goLeft := bornBatchGoLeft(featVal, thr, dLeft, mZero, mNan, catN, batch, t.SplitStrictLess)
 
 		left := leftChild.Gather(0, active)
 		right := rightChild.Gather(0, active)
@@ -103,6 +107,7 @@ func bornBoolSliceToF64[B tensor.Backend](b B, flags []bool, n int) *tensor.Tens
 func bornBatchGoLeft[B tensor.Backend](
 	featVal, thr, dLeft, mZero, mNan, isCat *tensor.Tensor[float64, B],
 	batch int,
+	strictLess bool,
 ) []bool {
 	fv := featVal.Data()
 	th := thr.Data()
@@ -129,12 +134,19 @@ func bornBatchGoLeft[B tensor.Backend](
 			t = th[i]
 		}
 		if i < len(ic) && ic[i] > 0.5 {
+			if math.IsNaN(f) {
+				f = 0
+			}
 			out[i] = f == t
 		} else {
 			if math.IsNaN(f) {
 				f = 0
 			}
-			out[i] = f <= t
+			if strictLess {
+				out[i] = f < t
+			} else {
+				out[i] = f <= t
+			}
 		}
 	}
 	return out

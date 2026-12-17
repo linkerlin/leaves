@@ -22,14 +22,20 @@ func TestShapGoldenSingleSplit(t *testing.T) {
 	forest := &tree.ForestIR{NumFeatures: 1, NumOutputGroups: 1, Trees: []tree.TreeIR{*tir}}
 
 	expl := NewTreeExplainer(forest)
+	if got := expl.ExpectedValue(); math.Abs(got-0.0) > 1e-12 {
+		t.Fatalf("ExpectedValue=%f want 0.0 (tree_path_dependent)", got)
+	}
 	x := [][]float64{{1.0}}
 	phi, err := expl.ShapleyValues(x)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := -2.0
+	want := -1.0
 	if math.Abs(phi[0][0]-want) > 1e-9 {
 		t.Errorf("phi[0]=%f want %f", phi[0][0], want)
+	}
+	if got := expl.ExpectedValue() + phi[0][0]; math.Abs(got-(-1.0)) > 1e-12 {
+		t.Errorf("additivity: expected+phi=%f want -1.0", got)
 	}
 }
 

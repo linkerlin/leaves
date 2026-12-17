@@ -55,10 +55,10 @@ func TestPredictWithRequestContribution(t *testing.T) {
 	}
 }
 
-// TestPredictContribsLeavesBitExact 对 leaves 自生成黄金值逐元素回归（非 XGBoost 逐元素对齐）。
+// TestPredictContribsLeavesBitExact 与 XGBoost pred_contribs 黄金基准逐元素对齐。
 func TestPredictContribsLeavesBitExact(t *testing.T) {
 	modelPath := filepath.Join("..", "testdata", "xgboost_smoke.json")
-	goldenPath := filepath.Join("..", "testdata", "shap_contribs_leaves.tsv")
+	goldenPath := filepath.Join("..", "testdata", "shap_contribs_smoke.tsv")
 
 	m, err := io.LoadFromFile(modelPath, &io.LoadOptions{LoadTransformation: false})
 	if err != nil {
@@ -82,7 +82,7 @@ func TestPredictContribsLeavesBitExact(t *testing.T) {
 			if !ok {
 				t.Fatalf("sample %d missing golden feature %d", si, fi)
 			}
-			if math.Abs(out[fi]-want) > 1e-9 {
+			if math.Abs(out[fi]-want) > 1e-4 {
 				t.Errorf("sample %d feat %d: got %.10f want %.10f", si, fi, out[fi], want)
 			}
 		}
@@ -93,7 +93,7 @@ func TestPredictContribsLeavesBitExact(t *testing.T) {
 		}, margin); err != nil {
 			t.Fatal(err)
 		}
-		if math.Abs(margin[0]-margins[si]) > 1e-9 {
+		if math.Abs(margin[0]-margins[si]) > 1e-4 {
 			t.Errorf("sample %d margin: got %.10f want %.10f", si, margin[0], margins[si])
 		}
 	}

@@ -123,23 +123,29 @@ func forestTreeCount(f *ForestIR, nEst int) int {
 }
 
 func walkTreeSteps(t *TreeIR, fvals []float64) int {
+	if t == nil || t.NumNodes <= 0 || len(t.LeftChild) == 0 || len(t.RightChild) == 0 {
+		return 1
+	}
 	nodeIdx := int32(0)
 	steps := 0
-	for {
+	for steps < t.NumNodes {
 		steps++
-		leftIsLeaf := t.LeftChild[nodeIdx] < 0
-		rightIsLeaf := t.RightChild[nodeIdx] < 0
-		goLeft := treeDecision(t, int(nodeIdx), fvals)
-		if goLeft {
-			if leftIsLeaf {
-				return steps
-			}
-			nodeIdx = t.LeftChild[nodeIdx]
-		} else {
-			if rightIsLeaf {
-				return steps
-			}
-			nodeIdx = t.RightChild[nodeIdx]
+		if nodeIdx < 0 || int(nodeIdx) >= len(t.LeftChild) || int(nodeIdx) >= len(t.RightChild) {
+			return steps
 		}
+		leftChild := t.LeftChild[nodeIdx]
+		rightChild := t.RightChild[nodeIdx]
+		goLeft := treeDecision(t, int(nodeIdx), fvals)
+		var next int32
+		if goLeft {
+			next = leftChild
+		} else {
+			next = rightChild
+		}
+		if next < 0 {
+			return steps
+		}
+		nodeIdx = next
 	}
+	return steps
 }

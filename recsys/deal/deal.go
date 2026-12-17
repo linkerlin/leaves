@@ -1,11 +1,14 @@
 package deal
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 	"github.com/linkerlin/leaves/v2/recsys"
 )
 
@@ -50,7 +53,26 @@ func Run(
 	var logs []LogEntry
 	for _, user := range users {
 		cands := byUser[user]
-		sort.Slice(cands, func(i, j int) bool { return cands[i].Score > cands[j].Score })
+		sort.Slice(cands, func(i, j int) bool {
+			iNaN := math.IsNaN(cands[i].Score)
+			jNaN := math.IsNaN(cands[j].Score)
+			if iNaN != jNaN {
+				return !iNaN
+			}
+			if (iNaN && jNaN) || cands[i].Score == cands[j].Score {
+				return cands[i].Item < cands[j].Item
+			}
+			return cands[i].Score > cands[j].Score
+		})
+		deduped := make([]recsys.ManifestRow, 0, len(cands))
+		seenItem := make(map[string]struct{}, len(cands))
+		for _, c := range cands {
+			if _, dup := seenItem[c.Item]; dup {
+				continue
+			}
+			seenItem[c.Item] = struct{}{}
+			deduped = append(deduped, c)
+		}
 		recent := recentByUser[user]
 		if recent == nil {
 			recent = map[string]struct{}{}
@@ -58,7 +80,7 @@ func Run(
 
 		var filtered []recsys.ManifestRow
 		droppedRecent := 0
-		for _, c := range cands {
+		for _, c := range deduped {
 			if _, seen := recent[c.Item]; seen {
 				droppedRecent++
 				continue
@@ -66,7 +88,7 @@ func Run(
 			filtered = append(filtered, c)
 		}
 
-		deck, droppedTag, overflow := pickWithTagLimit(filtered, cfg)
+		deck, afterTagFilter, droppedTag, overflow := pickWithTagLimit(filtered, cfg)
 		for i := range deck {
 			all = append(all, recsys.DealRow{
 				User: user, Item: deck[i].Item, Tag: deck[i].Tag,
@@ -77,7 +99,7 @@ func Run(
 			User:            user,
 			InputCandidates: len(cands),
 			AfterDedup:      len(filtered),
-			AfterTagFilter:  len(deck),
+			AfterTagFilter:  afterTagFilter,
 			DroppedRecent:   droppedRecent,
 			DroppedTag:      droppedTag,
 			Overflow:        overflow,
@@ -103,7 +125,7 @@ func sortedUsers(m map[string][]recsys.ManifestRow) []string {
 	return out
 }
 
-func pickWithTagLimit(cands []recsys.ManifestRow, cfg Config) (deck []recsys.ManifestRow, droppedTag int, overflow bool) {
+func pickWithTagLimit(cands []recsys.ManifestRow, cfg Config) (deck []recsys.ManifestRow, afterTagFilter int, droppedTag int, overflow bool) {
 	tagCnt := map[string]int{}
 	for _, c := range cands {
 		if tagCnt[c.Tag] >= cfg.MaxSameTag {
@@ -113,13 +135,14 @@ func pickWithTagLimit(cands []recsys.ManifestRow, cfg Config) (deck []recsys.Man
 		deck = append(deck, c)
 		tagCnt[c.Tag]++
 		if len(deck) >= cfg.DeckSize {
-			return deck, droppedTag, false
+			return deck, len(deck), droppedTag, false
 		}
 	}
+	afterTagFilter = len(deck)
 	if len(deck) < cfg.DeckSize {
 		overflow = fillOverflow(&deck, cands, cfg.DeckSize)
 	}
-	return deck, droppedTag, overflow
+	return deck, afterTagFilter, droppedTag, overflow
 }
 
 func fillOverflow(deck *[]recsys.ManifestRow, cands []recsys.ManifestRow, need int) bool {
@@ -154,18 +177,17 @@ func RecentItems(samples []recsys.Interaction) map[string]map[string]struct{} {
 	return out
 }
 
-// WriteLog 写发牌日志 JSONL。
+// WriteLog 写发牌日志 JSONL（原子写）。
 func WriteLog(path string, logs []LogEntry) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	enc := json.NewEncoder(f)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	for _, l := range logs {
 		if err := enc.Encode(l); err != nil {
 			return fmt.Errorf("deal: write log: %w", err)
 		}
+	}
+	if err := fsatomic.WriteFileAtomic(path, buf.Bytes(), 0o644); err != nil {
+		return fmt.Errorf("deal: write log: %w", err)
 	}
 	return nil
 }
@@ -222,7 +244,15 @@ func Validate(rows []recsys.DealRow, recent map[string]map[string]struct{}, maxS
 			return fmt.Errorf("deal: user %s deck size %d > %d", user, len(deck), deckSize)
 		}
 		seenItem := map[string]struct{}{}
+		seenRank := map[int]bool{}
 		for _, d := range deck {
+			if math.IsNaN(d.Score) || math.IsInf(d.Score, 0) {
+				return fmt.Errorf("deal: non-finite score for %s/%s", user, d.Item)
+			}
+			if d.Rank < 1 || seenRank[d.Rank] {
+				return fmt.Errorf("deal: invalid or duplicate rank %d for %s", d.Rank, user)
+			}
+			seenRank[d.Rank] = true
 			if _, ok := seenItem[d.Item]; ok {
 				return fmt.Errorf("deal: duplicate item %s for %s", d.Item, user)
 			}

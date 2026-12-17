@@ -18,6 +18,8 @@ type ForestIR struct {
 	WeightDrop []float64
 	// AverageOutput 是否对树输出取平均（LightGBM RandomForest 模式）。
 	AverageOutput bool
+	// SparseMissingZero CSR 稀疏矩阵未出现特征是否按 0.0 处理（LightGBM=true；XGBoost=false 即 NaN）。
+	SparseMissingZero bool
 	// Name 模型名称（如 "xgboost.gbtree", "lightgbm.gbdt"）。
 	Name string
 
@@ -157,9 +159,17 @@ type TreeIR struct {
 	SplitGain []float64
 	// SumHess [numNodes] 每个节点的 Hessian 和（覆盖率）。XGBoost 提供。
 	SumHess []float64
+	// LeafSumHess [numLeaves] 每个叶节点的 Hessian 和（可选，供 TreeSHAP 精确叶覆盖权重使用）。
+	LeafSumHess []float64
 
 	// OutputDim 向量叶维度（XGBoost size_leaf_vector；默认 1）。
 	OutputDim int
+	// SplitStrictLess 为 true 时数值分裂使用 fval < threshold（XGBoost 语义）；
+	// 默认 false 使用 fval <= threshold（LightGBM / leaves 语义）。
+	SplitStrictLess bool
+	// XGBCatRight 为 true 时分类分裂命中集合走右分支（XGBoost partition 语义）；
+	// 默认 false 命中走左分支（LightGBM 语义）。
+	XGBCatRight bool
 }
 
 // NLeaves 返回叶子数。

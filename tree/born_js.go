@@ -57,6 +57,16 @@ func (e *BornEngine) PredictLeafIndicesCSR(indptr, cols []int, vals, predictions
 	return e.native.PredictLeafIndicesCSR(indptr, cols, vals, predictions)
 }
 
+func (e *BornEngine) PredictMarginDense(vals []float64, nrows, ncols int, predictions []float64, nEstimators int) error {
+	return e.native.PredictMarginDense(vals, nrows, ncols, predictions, nEstimators)
+}
+
+func (e *BornEngine) PredictMarginCSR(indptr, cols []int, vals, predictions []float64, nEstimators int) error {
+	return e.native.PredictMarginCSR(indptr, cols, vals, predictions, nEstimators)
+}
+
+func (e *BornEngine) PreferBatchDispatch() bool { return false }
+
 // BornWebGPUAvailable js 无 WebGPU Born 路径。
 func BornWebGPUAvailable() bool { return false }
 

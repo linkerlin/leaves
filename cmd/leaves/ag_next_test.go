@@ -1187,7 +1187,7 @@ func TestAA1_FeatureSchemaAutoAlignAndMismatchGate(t *testing.T) {
 		fa := float64(i)
 		fb := float64(i%5) * 10.0
 		y := 2.0*fa - 0.5*fb + 1.0
-		sb.WriteString(fmt.Sprintf("U%03d,%.2f,%.2f,%.4f\n", i, fa, fb, y))
+		fmt.Fprintf(&sb, "U%03d,%.2f,%.2f,%.4f\n", i, fa, fb, y)
 	}
 	if err := os.WriteFile(trainCSV, []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -1212,7 +1212,7 @@ func TestAA1_FeatureSchemaAutoAlignAndMismatchGate(t *testing.T) {
 		fa := float64(i)
 		fb := float64(i%5) * 10.0
 		y := 2.0*fa - 0.5*fb + 1.0
-		sbRev.WriteString(fmt.Sprintf("%.2f,U%03d,ignored_str,%.2f,%.4f\n", fb, i, fa, y))
+		fmt.Fprintf(&sbRev, "%.2f,U%03d,ignored_str,%.2f,%.4f\n", fb, i, fa, y)
 	}
 	if err := os.WriteFile(reorderedCSV, []byte(sbRev.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -1278,7 +1278,7 @@ func TestAA2_SampleWeightColAndScalePosWeight(t *testing.T) {
 			y = 1
 			w = 2.5
 		}
-		sb.WriteString(fmt.Sprintf("%.2f,%.2f,%.2f,%d\n", f1, f2, w, y))
+		fmt.Fprintf(&sb, "%.2f,%.2f,%.2f,%d\n", f1, f2, w, y)
 	}
 	if err := os.WriteFile(csvPath, []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -1403,7 +1403,7 @@ func TestAA3_RankingDiagnosticsAndAdvancedTrainFlags(t *testing.T) {
 	var sbTw strings.Builder
 	sbTw.WriteString("x1,x2,label\n")
 	for i := 1; i <= 20; i++ {
-		sbTw.WriteString(fmt.Sprintf("%.2f,%.2f,%.2f\n", float64(i), float64(i%3), float64(i)*1.5))
+		fmt.Fprintf(&sbTw, "%.2f,%.2f,%.2f\n", float64(i), float64(i%3), float64(i)*1.5)
 	}
 	if err := os.WriteFile(twCSV, []byte(sbTw.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -1444,7 +1444,7 @@ func TestAA4_AutotuneBoundedReflectiveLoop(t *testing.T) {
 		if i >= 18 {
 			y = 1
 		}
-		sb.WriteString(fmt.Sprintf("ID_%03d,%s,%s,%s,%d\n", i, city, x1, x2, y))
+		fmt.Fprintf(&sb, "ID_%03d,%s,%s,%s,%d\n", i, city, x1, x2, y)
 	}
 	if err := os.WriteFile(dirtyCSV, []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -1489,7 +1489,7 @@ func TestAA5_PublishVerificationAndSchemaSync(t *testing.T) {
 	for i := 0; i < 24; i++ {
 		a := float64(i) * 0.5
 		b := float64(i%4) * 1.2
-		sb.WriteString(fmt.Sprintf("%.2f,%.2f,%.4f\n", a, b, a+b))
+		fmt.Fprintf(&sb, "%.2f,%.2f,%.4f\n", a, b, a+b)
 	}
 	if err := os.WriteFile(csvPath, []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -1554,7 +1554,7 @@ func TestAZ1_PredictLinkTransformsAndMetricsSummary(t *testing.T) {
 		x1 := float64(i%5) * 0.4
 		x2 := float64(i%3) * 0.3
 		cnt := math.Round(math.Exp(0.5*x1 + 0.3*x2))
-		sb.WriteString(fmt.Sprintf("%.2f,%.2f,%.0f\n", x1, x2, cnt))
+		fmt.Fprintf(&sb, "%.2f,%.2f,%.0f\n", x1, x2, cnt)
 	}
 	if err := os.WriteFile(poisPath, []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -1609,7 +1609,7 @@ func TestAZ1_PredictLinkTransformsAndMetricsSummary(t *testing.T) {
 		if i >= 15 {
 			lbl = 1
 		}
-		sb.WriteString(fmt.Sprintf("%.2f,%.2f,%d\n", x1, x2, lbl))
+		fmt.Fprintf(&sb, "%.2f,%.2f,%d\n", x1, x2, lbl)
 	}
 	if err := os.WriteFile(binPath, []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -1661,7 +1661,7 @@ func TestAZ2_InspectDeepProfileAndQuantOverlay(t *testing.T) {
 	for i := 0; i < 32; i++ {
 		a := float64(i) * 0.5
 		b := float64(i%4) * 1.1
-		sb.WriteString(fmt.Sprintf("%.2f,0.00,%.2f,%.4f\n", a, b, 2*a+b))
+		fmt.Fprintf(&sb, "%.2f,0.00,%.2f,%.4f\n", a, b, 2*a+b)
 	}
 	if err := os.WriteFile(csvPath, []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -1721,7 +1721,7 @@ func TestAZ3_SplitNAPolicyNaNAndDriftReport(t *testing.T) {
 		}
 		f2 := fmt.Sprintf("%.2f", float64(40-i)*0.2)
 		lbl := i % 2
-		sb.WriteString(fmt.Sprintf("%s,%s,%d\n", f1, f2, lbl))
+		fmt.Fprintf(&sb, "%s,%s,%d\n", f1, f2, lbl)
 	}
 	if err := os.WriteFile(dirtyCSV, []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -1805,7 +1805,7 @@ func TestAZ4_LessonsMetricsAndAutotuneDistillation(t *testing.T) {
 		x2 := float64(i%6) * 0.4
 		x3 := float64((i*3)%7) * 0.25
 		y := 1.8*x1 - 0.9*x2 + 0.5*x3
-		sb.WriteString(fmt.Sprintf("%.3f,%.3f,%.3f,%.4f\n", x1, x2, x3, y))
+		fmt.Fprintf(&sb, "%.3f,%.3f,%.3f,%.4f\n", x1, x2, x3, y)
 	}
 	if err := os.WriteFile(dataPath, []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)

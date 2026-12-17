@@ -321,7 +321,7 @@ x := [][]float64{{1.0, 2.0, 3.0}}
 contrib, _ := m.Explain().TreeSHAP(x)        // margin-space SHAP
 inter, _ := m.Explain().InteractionSHAP(x)   // interaction matrix
 mc, _ := m.Explain().TreeSHAPMulticlass(x)   // [sample][feature][class]
-base := m.Explain().ExpectedValue()          // baseline (all-zero features)
+base := m.Explain().ExpectedValue()          // tree_path_dependent expected baseline (matches XGBoost pred_contribs bias)
 
 imp := m.Explain().Importance(explain.ImportanceGain, nil)
 text := m.Explain().DumpText(nil)
@@ -372,7 +372,7 @@ all-zero features, matching the additivity convention of XGBoost's
 
 ## Metrics — `metrics/`
 
-Built-in RMSE / MAE / AUC / LogLoss / MAPE / RMSLE / NDCG@k / MAP, named to
+Built-in RMSE / MAE / AUC / LogLoss / MAPE / RMSLE / NDCG@k / MAP / cox-nloglik, named to
 match XGBoost's `eval_metric`:
 
 ```go
@@ -553,6 +553,9 @@ drill: `recsys/loop`.
 | [NOTES.md](NOTES.md) | Live compat notes (AutoTransform, etc.) |
 | [compatibility.md](compatibility.md) | External GBRT correctness matrix |
 | [AGENTS.md](AGENTS.md) | Project conventions |
+| [docs/deployment-and-rollback.md](docs/deployment-and-rollback.md) | Reproducible builds, deployment, and rollback runbook |
+| [docs/production-acceptance-report.md](docs/production-acceptance-report.md) | Blind peer review & final production acceptance report |
+| [scripts/build.ps1](scripts/build.ps1) / [scripts/build.sh](scripts/build.sh) | Reproducible release build scripts (`dist/SHA256SUMS.txt`) |
 | [examples/](examples/) | autotrain / wasm / http / train_from_model |
 
 ## Compatibility

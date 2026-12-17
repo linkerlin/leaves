@@ -21,11 +21,13 @@ type TrainParams struct {
 
 // GBTree 梯度提升树 booster。
 type GBTree struct {
-	forest     *tree.ForestIR
-	cfg        treebuilder.Config
-	treeMethod string
-	train      TrainParams
-	rng        *rand.Rand
+	forest       *tree.ForestIR
+	cfg          treebuilder.Config
+	treeMethod   string
+	train        TrainParams
+	rng          *rand.Rand
+	dartDropped  []int
+	dartPrepared bool
 }
 
 // NewGBTree 创建空 booster。
@@ -86,7 +88,38 @@ func NewGBTreeFromForest(f *tree.ForestIR, cfg treebuilder.Config, treeMethod st
 
 func (b *GBTree) setLearningRate(lr float64) { b.cfg.LearningRate = lr }
 
+// UpdateBuildConfig 在进入 Fit 时刷新建树配置与方法（用于 checkpoint 续训同步 GlobalBins）。
+func (b *GBTree) UpdateBuildConfig(cfg treebuilder.Config, treeMethod string) {
+	if b == nil {
+		return
+	}
+	b.cfg = cfg
+	if treeMethod != "" {
+		b.treeMethod = treeMethod
+	}
+}
+
 func (b *GBTree) NumOutputGroups() int { return b.forest.NumOutputGroups }
+
+// PrepareRound 在本轮计算梯度前抽取 DART 临时丢弃集合。
+func (b *GBTree) PrepareRound() {
+	b.dartDropped = nil
+	b.dartPrepared = true
+	if b.train.DART != nil && b.train.DART.RateDrop > 0 && len(b.forest.Trees) > 0 {
+		b.dartDropped = SampleDARTDrops(b.forest, *b.train.DART, len(b.forest.Trees), b.rng)
+	}
+}
+
+// PredictTrainMargins 计算用于训练残差的森林预测；若本轮启用 DART dropout，则临时跳过被丢弃的树。
+func (b *GBTree) PredictTrainMargins(dm data.Matrix, out []float64) {
+	if len(b.dartDropped) == 0 {
+		b.PredictMargins(dm, out)
+		return
+	}
+	saved := MaskDroppedTrees(b.forest, b.dartDropped)
+	b.PredictMargins(dm, out)
+	RestoreDroppedTrees(b.forest, b.dartDropped, saved)
+}
 
 // Boost 用当前梯度/Hessian 建树并加入森林。
 func (b *GBTree) Boost(dm data.Matrix, grad, hess []float64) {
@@ -126,7 +159,13 @@ func (b *GBTree) Boost(dm data.Matrix, grad, hess []float64) {
 
 	numNew := len(b.forest.Trees) - beforeTrees
 	if b.train.DART != nil && b.train.DART.RateDrop > 0 {
-		ApplyDARTDrop(b.forest, *b.train.DART, numNew, b.rng)
+		dropped := b.dartDropped
+		if !b.dartPrepared && dropped == nil && beforeTrees > b.train.DART.SkipDrop {
+			dropped = SampleDARTDrops(b.forest, *b.train.DART, beforeTrees, b.rng)
+		}
+		ApplyDARTNormalization(b.forest, *b.train.DART, dropped, numNew)
+		b.dartDropped = nil
+		b.dartPrepared = false
 	}
 	b.forest.IterationIndptr = append(b.forest.IterationIndptr, len(b.forest.Trees))
 }

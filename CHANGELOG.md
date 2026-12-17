@@ -5,6 +5,32 @@
 
 ## [Unreleased]
 
+### Hardened — Stage 4 工程加固、多轮双盲收口与可复现验收（2026-12-17）
+
+- **全 CLI 与控制面严格校验**：`cmd/leaves` 全子命令统一 `parseFlags` + `NArg()==0` 位置参数拒绝、`errHelp` 区分、输出路径符号链接防冲突；`predict` 显式区分 `--threshold` CSV 列契约；`publish --print-repro` 严格失败传播；`recsys/cmd/control` 接入 `Version`/`Commit`/`BuildDate` 与 `version` 子命令，移除死代码 `cmd/leaves/binary_diag.go`。
+- **内部工具链与数值精度收口**：`internal/artifact` 加固 `.quant.json` `EvalSymlinks` 越界防护与 `Publish` 自覆盖拦截；`internal/evolve` 保持 `Round4` 的 `NaN`/`Inf` 语义并防护非有限 Pareto 对比；`internal/autotune` 在 `ExecuteTrain` 统一收敛 `ctx`、阻断 `--resume` 损坏静默回退、`--emit-rounds -` 与 `--cv` 冲突；`internal/evalcmp` 校验输出组与特征 schema 一致性；`objective/survival` 修复 `PartialNLL` 加回 `math.Log(prep.maxW)` 恢复严格权重缩放不变性。
+- **推理 / IO / 存储与服务模板精细打磨**：`tree/decision` 分离 `TreeDecision` 热路径与 `TreeDecisionChecked` 完整诊断入口并防护 32 位位图偏移溢出；`io/onnx_tree` 严格拦截 `n_targets<=0`、孤立 target、多出口 `BaseScores` 广播及轮转 `IterationIndptr` 检验；`recsys/ledger` 统一流式 `replayStream`（关闭只读句柄后再截断、锁文件 symlink 拦截、`cloneDecision` 深拷贝）；`internal/fsatomic/stage` 对 `os.Lstat`、日志目录逃逸及 Windows 只读权限恢复完成闭环；`examples/serving-template` 补齐 `GET/HEAD` 方法守卫、`*float64` 零值预测 JSON 保留及无目录泄露 `/meta`。
+- **可复现交付工程同步**：`scripts/{build.ps1,build.sh}` 与 `.github/workflows/{ci.yml,release.yml,fuzz.yml}` 对齐 `go 1.26.x`、`SOURCE_DATE_EPOCH` 确定性构建、`serving-template` 三系统矩阵及 10 条目 `SHA256SUMS.txt` 校验，并完成最新冻结验收报告 [`docs/production-acceptance-report.md`](docs/production-acceptance-report.md)。
+
+### Fixed — 热更新所有权、账本提交边界与服务路径监狱
+
+- **模型热替换**：`ReplaceEngine` 遇到已经安装的同一个引擎时不再关闭它。`Close` 之后的发布会被拒绝，且不会代调用方关闭那个新引擎。`Reload` 在同一把锁里完成加载和发布，后进入临界区的加载覆盖先进入的。`Use` 在回调期间钉住引擎。预测如果看见的是已经退休的槽，会改读当前槽，而不是在新引擎已经装上时失败。旧引擎 `Close` 的错误会记在槽上，后到的关闭调用也能看见。
+- **账本**：只有以换行结束的行算已提交。`Open` 默认截断未换行的尾巴。追加前在文件锁内追上其他进程已经写入的行；已经在内存里且字段相同的行重放时直接跳过，不会把曝光 ID 再挂一次。游标按本次写入的字节数前进。曝光和反馈的批量重试如果发现完全相同的记录，会跳过已在盘上的部分并继续写剩余行。追加写失败时会把文件截断回原长度并 fsync。新文件的目录同步失败时会删掉该文件，让重试重新创建。
+- **目录发布**：`StageDir` 把「移走旧目录、放入新目录」记进日志。旧目录已经改名到备份之后，失败路径不会删掉暂存目录，除非备份已经放回目标。父目录先刷盘，日志才记成已发布，然后才删除备份。相对路径的父目录 `.` 同样刷盘。崩溃后 `RecoverPendingStage` 或下一次 `StageDir` 会把已经备好的暂存目录换上，或在暂存目录不在时把备份放回去。`Stat` 遇到的不是「不存在」的错误会失败返回，不会被当成目录缺失，也不会因此删掉已有账本。账本文件在已有提交之后消失，下一次追加会失败，而不是另起一个空文件。
+- **serving-template**：配置了管理令牌但没有 `LEAVES_MODEL_ALLOW_DIR` 时，启动和 `/admin/reload` 都拒绝。重载会先打开允许目录和模型文件，用两个句柄的最终路径做 `filepath.Rel` 包含判断，不再把目录名末尾的 `\` 裁掉，也不再对模型路径做第二次符号链接遍历。拒绝时不回显句柄解析出的外部路径。非 Windows 上句柄路径只来自 `/proc/self/fd`，读失败即拒绝。内容复制到 `0700` 私有目录后加载。`Host.Close` 会等已退休槽上的请求结束。扁平矩阵和逐行矩阵都受同一个 8 MiB 浮点上限约束。
+
+### Fixed — survival:cox 同时间风险集与默认评估指标
+
+- **Breslow 同时间事件**：`survival:cox` 按 `|time|` 分桶一次累计 hazard。同一事件时间上的梯度不再依赖输入顺序，并与加权偏似然的有限差分一致。权重长度不匹配、负权重或非有限权重直接报错。
+- **`cox-nloglik`**：注册为 `survival:cox` 的默认 `eval_metric`（`metrics.CoxNLogLik` 与 `objective.Cox.PartialNLL` 同一公式）。预测输入是 log 风险比。该指标不能按 group 切开风险集。
+
+### Hardened — 工业级生产可靠性与可复现交付工程强化
+
+- **推理生命周期与编解码防线（`model` / `tree` / `io`）**：`Ensemble` 基于 `atomic.Pointer[engineSlot]` + `Lease` 引用排空通道实现无锁热替换与 `DetachEngine` 安全排空；`NativeEngine` 全入口（Dense / CSR / LeafIndices）覆盖 `checkedMulInt` 整数溢出与特征数校验；ONNX 解析拦截重复 ID、冲突目标、非有限权重/阈值、悬空边及不可达孤立成环子图；XGBoost 导出执行 `visited` 判环并藉 `math.Nextafter32` 精确对齐 `<=` 与单精度 `<` 边界。
+- **数值核心与可解释性防卫（`objective` / `explain` / `metrics` / `treebuilder`）**：修正加权 Breslow Cox 二阶导（`wExp*rK - wExp*wExp*sK`）与 `±Inf`/零权重防卫；LambdaRank 零分配过滤非有限预测/标签与全路径 `clampMinHess` 钳制；`TreeExplainer` 对齐 Lundberg `tree_path_dependent` 权重守恒，补齐树拓扑与越界特征 `DefaultLeft` 防护；加权指标 `evalWeighted*` 全量拦截非有限输入与非整数多分类标签，并在极值权重下规范化计算 `AUC`。
+- **控制面与独立 HTTP 服务模板（`recsys/*` / `fsatomic` / `examples/serving-template`）**：`internal/fsatomic` 提供文件锁与全有/全无尾部截断恢复；`recsys/{ledger,release,monitor,eval,replay}` 全面收紧 fail-closed 门禁、未知状态拦截及因果时序校验；`serving-template` 补齐并发 `Lease` 防护、`reloadMu` 串行热重载、Bearer 令牌 `ConstantTimeCompare` 鉴权、`LEAVES_MODEL_ALLOW_DIR` 符号链接 containment 校验与请求体/超时约束。
+- **可复现交付体系与双盲验收**：新增确定性构建脚本 [`scripts/build.ps1`](scripts/build.ps1) / [`scripts/build.sh`](scripts/build.sh)（输出 `dist/` 与 `SHA256SUMS.txt`）、[`.github/workflows/release.yml`](.github/workflows/release.yml)、拓展 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 覆盖 `serving-template`，并交付 [`docs/deployment-and-rollback.md`](docs/deployment-and-rollback.md) 与 [`docs/production-acceptance-report.md`](docs/production-acceptance-report.md)。
+
 ### Added — AG-NEXT, AG-DEEP, AG-OMNI, AG-APEX & AG-ZENITH（Agentic 全链路深化与全息自治收口）
 
 - **CLI 新子命令与有界演化自治**：`leaves autotune`（一键有界预算反射式演化自治闭环，串联 `sniff` 脏数据自适应 → `lessons` 跨任务记忆召回 `prior_lessons` → `baseline` → `diagnose` → `runs propose/crossover` → 最优模型定稿与经验自动沉淀 `distilled_lesson`）、`leaves split`（零泄漏 `random|stratified|group|time` 数据切分，支持 `--na-policy nan` 保留含缺失特征行并输出 `missing_cells`、`label_means`、`max_label_drift`、`leakage_ok`）、`leaves runs <status|pareto|select-parent|check-dup|crossover|propose>`（运行账本原生分析、折级 Pareto 选父、双亲交叉重组与防重变异提案）、`leaves diagnose`（一站式全息 ASI 诊断包，联动 `--metrics`/`--rounds`/`--model`/`--data` 输出 `zero_gain_features`、`suggested_drop_cols`、`suggested_scale_pos_weight` 与 `suggested_cli_args`）、`leaves compare`（多模型同台评测与配对 Bootstrap 置信区间显著性检验）、`leaves schema`（机器自省 CLI 契约，支持 `--command`/`--subcommand`）。

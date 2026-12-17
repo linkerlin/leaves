@@ -3,6 +3,8 @@
 package treebuilder
 
 import (
+	"math"
+
 	bornwebgpu "github.com/born-ml/born/backend/webgpu"
 	"github.com/born-ml/born/tensor"
 )
@@ -11,10 +13,14 @@ import (
 func batchGainScanHistF32OnGPU(
 	gpu *bornwebgpu.Backend,
 	rows []gpuHistF32Row,
-	sumG, sumH, lambda float64,
+	sumG, sumH, lambda, minHessian float64,
 ) map[int]gpuGainPick {
 	out := make(map[int]gpuGainPick, len(rows))
 	if len(rows) == 0 {
+		return out
+	}
+	totalDenom := sumH + lambda
+	if totalDenom <= 0 || math.IsNaN(totalDenom) || math.IsInf(totalDenom, 0) {
 		return out
 	}
 	if len(rows) == 1 {
@@ -23,7 +29,7 @@ func batchGainScanHistF32OnGPU(
 		if prefix < 1 {
 			return out
 		}
-		split, gain, ok := gainScanHistF32OnGPU(gpu, row.histG[:prefix], row.histH[:prefix], sumG, sumH, lambda)
+		split, gain, ok := gainScanHistF32OnGPU(gpu, row.histG[:prefix], row.histH[:prefix], sumG, sumH, lambda, minHessian)
 		if ok {
 			out[row.feat] = gpuGainPick{splitIdx: split, gain: gain, ok: true}
 		}
@@ -102,7 +108,7 @@ func batchGainScanHistF32OnGPU(
 			rowHL[s] = 0
 			rowHR[s] = 0
 		}
-		split, gain, err := bestSplitFromGainData(rowGain, rowHL, rowHR)
+		split, gain, err := bestSplitFromGainData(rowGain, rowHL, rowHR, lambda, minHessian)
 		if err != nil || split < 0 {
 			continue
 		}

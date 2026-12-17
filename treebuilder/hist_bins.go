@@ -11,14 +11,17 @@ const (
 
 // FeatureBins 单列特征的全局直方图分箱。
 type FeatureBins struct {
-	Cuts    []float64
-	NumBins int
+	Cuts     []float64
+	NumBins  int
+	MaxVal   float64
+	HasNaN   bool
+	HasValid bool
 }
 
 // GlobalHistBins 训练期全局分箱缓存（每特征一次 histCutPoints + 行级 bin 索引）。
 type GlobalHistBins struct {
 	byFeat []FeatureBins
-	rowBin [][]int32 // rowBin[feat][row]
+	rowBin [][]int32 // rowBin[feat][row]，-1 表示 NaN
 }
 
 func histBinPolicy(cfg Config) string {
@@ -49,21 +52,35 @@ func BuildGlobalHistBins(dm data.Matrix, maxBin int, feats []int) *GlobalHistBin
 			continue
 		}
 		vals := extractFeatureColumn(dm, f)
-		cuts, numBins := histCutPoints(vals, maxBin)
-		out.byFeat[f] = FeatureBins{Cuts: cuts, NumBins: numBins}
-		if numBins > 1 {
+		cuts, numBins, st := histCutPointsWithStats(vals, maxBin)
+		out.byFeat[f] = FeatureBins{
+			Cuts:     cuts,
+			NumBins:  numBins,
+			MaxVal:   st.maxVal,
+			HasNaN:   st.hasNaN,
+			HasValid: st.hasValid,
+		}
+		if numBins > 1 || (st.hasNaN && st.hasValid) {
 			out.rowBin[f] = computeRowBins(vals, cuts)
 		}
 	}
 	return out
 }
 
-// RowBin 返回特征 f 的预计算行级 bin 索引。
+// RowBin 返回特征 f 的预计算行级 bin 索引（-1 表示缺失 NaN）。
 func (g *GlobalHistBins) RowBin(feat int) []int32 {
 	if g == nil || feat < 0 || feat >= len(g.rowBin) {
 		return nil
 	}
 	return g.rowBin[feat]
+}
+
+// HasNaNFeature 报告全局统计中特征 f 是否存在 NaN。
+func (g *GlobalHistBins) HasNaNFeature(feat int) bool {
+	if g == nil || feat < 0 || feat >= len(g.byFeat) {
+		return false
+	}
+	return g.byFeat[feat].HasNaN
 }
 
 func computeRowBins(vals []float64, cuts []float64) []int32 {
@@ -74,7 +91,7 @@ func computeRowBins(vals []float64, cuts []float64) []int32 {
 	return bins
 }
 
-// Lookup 返回特征 f 的全局切点；常量列返回 ok=false。
+// Lookup 返回特征 f 的全局切点；常量列（无 NaN）返回 ok=false。
 func (g *GlobalHistBins) Lookup(feat int) (cuts []float64, numBins int, ok bool) {
 	if g == nil || feat < 0 || feat >= len(g.byFeat) {
 		return nil, 0, false
@@ -84,6 +101,17 @@ func (g *GlobalHistBins) Lookup(feat int) (cuts []float64, numBins int, ok bool)
 		return nil, 0, false
 	}
 	return fb.Cuts, fb.NumBins, true
+}
+
+func (g *GlobalHistBins) featureInfo(feat int) (FeatureBins, bool) {
+	if g == nil || feat < 0 || feat >= len(g.byFeat) {
+		return FeatureBins{}, false
+	}
+	fb := g.byFeat[feat]
+	if fb.NumBins <= 1 && (!fb.HasNaN || !fb.HasValid) {
+		return FeatureBins{}, false
+	}
+	return fb, true
 }
 
 func ensureGlobalBins(dm data.Matrix, cfg *Config) {

@@ -2,6 +2,7 @@ package contract
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 )
 
 // HashFile 计算文件内容 sha256（hex）。
@@ -44,22 +47,17 @@ func FeatureSchemaHash(names []string, defaults []float64) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// WriteJSONL 逐行写 JSON 数组元素（时间字段须已为 UTC）。
+// WriteJSONL 逐行写 JSON 数组元素（时间字段须已为 UTC，原子写）。
 func WriteJSONL[T any](path string, rows []T) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return fmt.Errorf("contract: create %s: %w", path, err)
-	}
-	defer f.Close()
-	w := bufio.NewWriter(f)
-	enc := json.NewEncoder(w)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	for i := range rows {
 		if err := enc.Encode(rows[i]); err != nil {
 			return fmt.Errorf("contract: encode %s row %d: %w", path, i, err)
 		}
 	}
-	if err := w.Flush(); err != nil {
-		return fmt.Errorf("contract: flush %s: %w", path, err)
+	if err := fsatomic.WriteFileAtomic(path, buf.Bytes(), 0o644); err != nil {
+		return fmt.Errorf("contract: write %s: %w", path, err)
 	}
 	return nil
 }

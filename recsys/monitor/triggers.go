@@ -1,9 +1,13 @@
 package monitor
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"sync"
 	"time"
 
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 	"github.com/linkerlin/leaves/v2/recsys/contract"
 )
 
@@ -42,15 +46,23 @@ type Fired struct {
 }
 
 type triggerState struct {
-	streak    int
-	lastFired time.Time
+	Streak    int       `json:"streak"`
+	LastFired time.Time `json:"last_fired,omitempty"`
+}
+
+type triggerStateFile struct {
+	SchemaVersion int                      `json:"schema_version"`
+	LastWindowEnd time.Time                `json:"last_window_end,omitempty"`
+	States        map[string]*triggerState `json:"states"`
 }
 
 // TriggerSet 有状态触发器集合：跨窗口累计越界序列、记录冷却。
-// 单 goroutine 使用；状态不持久化（重启后从当前窗口重新累计）。
+// 线程安全；支持 SaveState / LoadState 跨进程持久化。
 type TriggerSet struct {
-	rules  []Trigger
-	states map[string]*triggerState
+	mu            sync.Mutex
+	rules         []Trigger
+	states        map[string]*triggerState
+	lastWindowEnd time.Time
 }
 
 // NewTriggerSet 校验并构建触发器集合。
@@ -87,35 +99,112 @@ func NewTriggerSet(rules []Trigger) (*TriggerSet, error) {
 }
 
 // Evaluate 喂入一个窗口报告，返回本窗口触发的规则（可为空）。
-// 未配置阈值的指标（States 中缺失）不计越界并重置该规则的连续计数。
+// 同一指标存在多条评估状态时取最严重结论；未配置阈值的指标重置连续计数。
 func (ts *TriggerSet) Evaluate(rep *Report, now time.Time) []Fired {
+	if ts == nil || rep == nil {
+		return nil
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if !rep.WindowEnd.IsZero() && !ts.lastWindowEnd.IsZero() && !rep.WindowEnd.After(ts.lastWindowEnd) {
+		return nil
+	}
+	if !rep.WindowEnd.IsZero() {
+		ts.lastWindowEnd = rep.WindowEnd
+	}
+	statusSev := func(st string) int {
+		if v, ok := severity[st]; ok {
+			return v
+		}
+		// 未知门禁状态 fail-closed：至少视为 warn 级别避免静默归零 streak。
+		return severity[contract.StatusWarn]
+	}
 	stateByMetric := map[string]State{}
 	for _, s := range rep.States {
-		stateByMetric[s.Name] = s
+		prev, exists := stateByMetric[s.Name]
+		if !exists || statusSev(s.Status) > statusSev(prev.Status) {
+			stateByMetric[s.Name] = s
+		}
 	}
 	var fired []Fired
 	for i := range ts.rules {
 		r := &ts.rules[i]
 		st := ts.states[r.Name]
 		s, ok := stateByMetric[r.Metric]
-		if !ok || severity[s.Status] < severity[r.Level] {
-			st.streak = 0
+		if !ok || statusSev(s.Status) < severity[r.Level] {
+			st.Streak = 0
 			continue
 		}
-		st.streak++
-		if st.streak < r.Consecutive {
+		st.Streak++
+		if st.Streak < r.Consecutive {
 			continue
 		}
-		if r.Cooldown > 0 && !st.lastFired.IsZero() && now.Sub(st.lastFired) < r.Cooldown {
-			continue // 冷却期内抑制；streak 保留，冷却结束且仍越界时会再触发
+		if r.Cooldown > 0 && !st.LastFired.IsZero() {
+			elapsed := now.Sub(st.LastFired)
+			if elapsed >= 0 && elapsed < r.Cooldown {
+				continue // 冷却期内抑制；streak 保留，冷却结束且仍越界时会再触发
+			}
+			if elapsed < 0 {
+				// 时钟回调保护：避免异常未来时间戳永久锁死触发器
+				st.LastFired = time.Time{}
+			}
 		}
-		st.lastFired = now
+		st.LastFired = now
 		fired = append(fired, Fired{
 			Rule: r.Name, Metric: r.Metric, Action: r.Action,
-			Reason: fmt.Sprintf("%s %s for %d consecutive window(s): %s", r.Metric, s.Status, st.streak, s.Reason),
-			Streak: st.streak,
+			Reason: fmt.Sprintf("%s %s for %d consecutive window(s): %s", r.Metric, s.Status, st.Streak, s.Reason),
+			Streak: st.Streak,
 		})
-		st.streak = 0
+		st.Streak = 0
 	}
 	return fired
+}
+
+// SaveState 将触发器累计窗口与冷却状态原子持久化到 path。
+func (ts *TriggerSet) SaveState(path string) error {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	snap := triggerStateFile{
+		SchemaVersion: contract.SchemaVersion,
+		LastWindowEnd: ts.lastWindowEnd,
+		States:        make(map[string]*triggerState, len(ts.states)),
+	}
+	for k, v := range ts.states {
+		cp := *v
+		snap.States[k] = &cp
+	}
+	if err := fsatomic.WriteJSONAtomic(path, snap, 0o644); err != nil {
+		return fmt.Errorf("monitor: save trigger state %s: %w", path, err)
+	}
+	return nil
+}
+
+// LoadState 从持久化状态文件恢复匹配规则的连续越界计数与冷却时间戳。
+func (ts *TriggerSet) LoadState(path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("monitor: read trigger state %s: %w", path, err)
+	}
+	var snap triggerStateFile
+	if err := json.Unmarshal(b, &snap); err != nil {
+		return fmt.Errorf("monitor: parse trigger state %s: %w", path, err)
+	}
+	if snap.SchemaVersion != contract.SchemaVersion {
+		return fmt.Errorf("monitor: unsupported trigger state schema_version %d", snap.SchemaVersion)
+	}
+	for name, saved := range snap.States {
+		if saved != nil && saved.Streak < 0 {
+			return fmt.Errorf("monitor: invalid negative streak %d for rule %s", saved.Streak, name)
+		}
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.lastWindowEnd = snap.LastWindowEnd
+	for name, st := range ts.states {
+		if saved, ok := snap.States[name]; ok && saved != nil {
+			st.Streak = saved.Streak
+			st.LastFired = saved.LastFired
+		}
+	}
+	return nil
 }

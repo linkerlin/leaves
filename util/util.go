@@ -37,7 +37,7 @@ func ReadParamsUntilBlank(reader *bufio.Reader) (stringParams, error) {
 			return nil, err
 		}
 		line = strings.TrimSpace(line)
-		if line != "\n" {
+		if line != "" {
 			break
 		}
 	}
@@ -192,31 +192,37 @@ func NumberOfSetBits(bitset []uint32) uint32 {
 	return count
 }
 
-// ConstructBitset return a slice where bits in place of `values` are set
+const maxBitsetCategoryID = 1 << 20
+
+// ConstructBitset return a slice where bits in place of `values` are set.
 func ConstructBitset(values []int) []uint32 {
-	if len(values) == 0 {
+	bs, err := ConstructBitsetChecked(values)
+	if err != nil {
 		return nil
 	}
-	max := values[0]
+	return bs
+}
+
+// ConstructBitsetChecked 校验类别非负且不超过硬上限后构造 bitset。
+func ConstructBitsetChecked(values []int) ([]uint32, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	max := 0
 	for _, v := range values {
+		if v < 0 || v > maxBitsetCategoryID {
+			return nil, fmt.Errorf("util: invalid categorical bit index %d (must be in [0,%d])", v, maxBitsetCategoryID)
+		}
 		if v > max {
 			max = v
 		}
 	}
-	max++
-
-	nBitsetValues := max / 32
-	if max%32 != 0 {
-		nBitsetValues++
-	}
-
-	bitset := make([]uint32, nBitsetValues)
+	nWords := (max + 1 + 31) / 32
+	bitset := make([]uint32, nWords)
 	for _, v := range values {
-		i1 := v / 32
-		i2 := v % 32
-		bitset[i1] |= 1 << uint32(i2)
+		bitset[v/32] |= 1 << uint32(v%32)
 	}
-	return bitset
+	return bitset, nil
 }
 
 func AlmostEqualFloat64(a, b, threshold float64) bool {
@@ -261,16 +267,25 @@ func SigmoidFloat64SliceInplace(vec []float64) {
 }
 
 func SoftmaxFloat64Slice(rawValues []float64, outputValues []float64, startIndex int) {
+	if len(rawValues) == 0 {
+		return
+	}
+	maxV := rawValues[0]
+	for _, v := range rawValues[1:] {
+		if v > maxV {
+			maxV = v
+		}
+	}
 	sum := 0.0
 	for i, v := range rawValues {
-		exp := math.Exp(v)
+		exp := math.Exp(v - maxV)
 		outputValues[startIndex+i] = exp
 		sum += exp
 	}
 	if sum != 0.0 {
-		inv_sum := 1.0 / sum
+		invSum := 1.0 / sum
 		for i := startIndex; i < startIndex+len(rawValues); i++ {
-			outputValues[i] *= inv_sum
+			outputValues[i] *= invSum
 		}
 	}
 }

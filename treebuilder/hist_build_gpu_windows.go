@@ -16,7 +16,7 @@ func batchAccumulateHistWebGPU(
 	sumG, sumH, lambda float64,
 	cfg Config,
 ) map[int]gpuHistResult {
-	if trainWebGPUDisabled || len(feats) == 0 {
+	if trainWebGPUDisabled.Load() || len(feats) == 0 {
 		return nil
 	}
 
@@ -24,7 +24,7 @@ func batchAccumulateHistWebGPU(
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				trainWebGPUDisabled = true
+				trainWebGPUDisabled.Store(true)
 				log.Printf("[leaves/train] accel: webgpu hist batch error (%v), disabled for session", r)
 				out = nil
 			}
@@ -64,7 +64,7 @@ func batchAccumulateHistWebGPU(
 				continue
 			}
 
-			gainPicks := batchGainScanHistF32OnGPU(gpu, rows, sumG, sumH, lambda)
+			gainPicks := batchGainScanHistF32OnGPU(gpu, rows, sumG, sumH, lambda, cfg.MinHessian)
 			gainHits := 0
 			for _, row := range rows {
 				if pick, ok := gainPicks[row.feat]; ok && pick.ok {

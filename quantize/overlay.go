@@ -3,8 +3,10 @@ package quantize
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 	"github.com/linkerlin/leaves/v2/tree"
 )
 
@@ -37,15 +39,48 @@ func FromOverlay(f *tree.ForestIR, ov Overlay) (*QuantizedForest, error) {
 		return nil, fmt.Errorf("quantize: nil base forest")
 	}
 	levels := ov.Levels
-	if levels <= 0 {
+	if levels == 0 {
 		levels = Levels
+	}
+	if levels < 1 || levels > Levels {
+		return nil, fmt.Errorf("quantize: overlay levels %d out of range [1, %d]", levels, Levels)
+	}
+	nFeat := f.NumFeatures
+	if nFeat <= 0 {
+		nFeat = 1
+	}
+	if len(ov.FeatureMin) < nFeat || len(ov.FeatureSpan) < nFeat {
+		return nil, fmt.Errorf("quantize: overlay feature bounds len (%d, %d) < num_features %d",
+			len(ov.FeatureMin), len(ov.FeatureSpan), nFeat)
+	}
+	for i := 0; i < nFeat; i++ {
+		if math.IsNaN(ov.FeatureMin[i]) || math.IsInf(ov.FeatureMin[i], 0) {
+			return nil, fmt.Errorf("quantize: non-finite overlay feature_min[%d]", i)
+		}
+		if math.IsNaN(ov.FeatureSpan[i]) || math.IsInf(ov.FeatureSpan[i], 0) || ov.FeatureSpan[i] < 0 {
+			return nil, fmt.Errorf("quantize: invalid overlay feature_span[%d]=%v", i, ov.FeatureSpan[i])
+		}
 	}
 	if len(ov.QThreshold) != len(f.Trees) {
 		return nil, fmt.Errorf("quantize: overlay q_threshold trees %d != base trees %d", len(ov.QThreshold), len(f.Trees))
 	}
-	for ti, qt := range ov.QThreshold {
-		if len(qt) != f.Trees[ti].NumNodes {
-			return nil, fmt.Errorf("quantize: overlay tree %d nodes %d != base %d", ti, len(qt), f.Trees[ti].NumNodes)
+	if len(ov.Quantized) != len(f.Trees) {
+		return nil, fmt.Errorf("quantize: overlay quantized trees %d != base trees %d", len(ov.Quantized), len(f.Trees))
+	}
+	for ti := range f.Trees {
+		if len(ov.QThreshold[ti]) != f.Trees[ti].NumNodes {
+			return nil, fmt.Errorf("quantize: overlay tree %d q_threshold nodes %d != base %d",
+				ti, len(ov.QThreshold[ti]), f.Trees[ti].NumNodes)
+		}
+		if len(ov.Quantized[ti]) != f.Trees[ti].NumNodes {
+			return nil, fmt.Errorf("quantize: overlay tree %d quantized nodes %d != base %d",
+				ti, len(ov.Quantized[ti]), f.Trees[ti].NumNodes)
+		}
+		for ni := 0; ni < f.Trees[ti].NumNodes; ni++ {
+			if ov.Quantized[ti][ni] && (ov.QThreshold[ti][ni] < 0 || int(ov.QThreshold[ti][ni]) > levels) {
+				return nil, fmt.Errorf("quantize: overlay tree %d node %d q_threshold=%d out of range [0,%d]",
+					ti, ni, ov.QThreshold[ti][ni], levels)
+			}
 		}
 	}
 	return &QuantizedForest{
@@ -58,14 +93,12 @@ func FromOverlay(f *tree.ForestIR, ov Overlay) (*QuantizedForest, error) {
 	}, nil
 }
 
-// SaveOverlayFile 把量化侧车写成 JSON。
+// SaveOverlayFile 把量化侧车原子写入 JSON。
 func SaveOverlayFile(path, base string, qf *QuantizedForest) error {
-	b, err := json.MarshalIndent(qf.Overlay(base), "", "  ")
-	if err != nil {
-		return err
+	if qf == nil {
+		return fmt.Errorf("quantize: nil quantized forest")
 	}
-	b = append(b, '\n')
-	return os.WriteFile(path, b, 0o644)
+	return fsatomic.WriteJSONAtomic(path, qf.Overlay(base), 0o644)
 }
 
 // LoadOverlayFile 读取量化侧车 JSON。

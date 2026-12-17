@@ -100,7 +100,7 @@ func TestFindBestHistSplitGPUBatch(t *testing.T) {
 		NumThreads:    4,
 	}
 	row := make([]float64, dm.NumCol())
-	pick := findBestHistSplit(dm, idx, []int{0, 1, 2, 3, 4, 5, 6, 7}, grad, hess, []float64{0}, []float64{0}, row, 0, cfg)
+	pick := findBestHistSplit(dm, idx, []int{0, 1, 2, 3, 4, 5, 6, 7}, grad, hess, []float64{0}, []float64{0}, row, 0, unboundedInterval(), cfg)
 	_ = pick
 	treeIR := BuildHist(dm, idx, grad, hess, cfg)
 	if treeIR == nil {

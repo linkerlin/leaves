@@ -1,11 +1,13 @@
 package io
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 	"github.com/linkerlin/leaves/v2/linear"
 	"github.com/linkerlin/leaves/v2/model"
 	"github.com/linkerlin/leaves/v2/tree"
@@ -41,34 +43,43 @@ type linearJSON struct {
 }
 
 type forestJSON struct {
-	NumFeatures     int        `json:"num_features"`
-	NumOutputGroups int        `json:"num_output_groups"`
-	BaseScore       float64    `json:"base_score"`
-	BaseScores      []float64  `json:"base_scores,omitempty"`
-	AverageOutput   bool       `json:"average_output"`
-	Name            string     `json:"name"`
-	NumParallelTree int        `json:"num_parallel_tree,omitempty"`
-	IterationIndptr []int      `json:"iteration_indptr,omitempty"`
-	TreeInfo        []int      `json:"tree_info,omitempty"`
-	WeightDrop      []float64  `json:"weight_drop,omitempty"`
-	Trees           []treeJSON `json:"trees"`
+	NumFeatures       int        `json:"num_features"`
+	NumOutputGroups   int        `json:"num_output_groups"`
+	BaseScore         float64    `json:"base_score"`
+	BaseScores        []float64  `json:"base_scores,omitempty"`
+	AverageOutput     bool       `json:"average_output"`
+	SparseMissingZero bool       `json:"sparse_missing_zero,omitempty"`
+	Name              string     `json:"name"`
+	NumParallelTree   int        `json:"num_parallel_tree,omitempty"`
+	IterationIndptr   []int      `json:"iteration_indptr,omitempty"`
+	TreeInfo          []int      `json:"tree_info,omitempty"`
+	WeightDrop        []float64  `json:"weight_drop,omitempty"`
+	Trees             []treeJSON `json:"trees"`
 }
 
 type treeJSON struct {
-	NumLeaves      int       `json:"num_leaves"`
-	NumNodes       int       `json:"num_nodes"`
-	MaxDepth       int       `json:"max_depth"`
-	OutputDim      int       `json:"output_dim,omitempty"`
-	SplitFeature   []int32   `json:"split_feature"`
-	SplitThreshold []float64 `json:"split_threshold"`
-	DefaultLeft    []bool    `json:"default_left"`
-	MissingZero    []bool    `json:"missing_zero"`
-	MissingNan     []bool    `json:"missing_nan"`
-	LeftChild      []int32   `json:"left_child"`
-	RightChild     []int32   `json:"right_child"`
-	LeafValue      []float64 `json:"leaf_value"`
-	SplitGain      []float64 `json:"split_gain,omitempty"`
-	SumHess        []float64 `json:"sum_hess,omitempty"`
+	NumLeaves       int       `json:"num_leaves"`
+	NumNodes        int       `json:"num_nodes"`
+	MaxDepth        int       `json:"max_depth"`
+	OutputDim       int       `json:"output_dim,omitempty"`
+	SplitFeature    []int32   `json:"split_feature"`
+	SplitThreshold  []float64 `json:"split_threshold"`
+	DefaultLeft     []bool    `json:"default_left"`
+	MissingZero     []bool    `json:"missing_zero"`
+	MissingNan      []bool    `json:"missing_nan"`
+	LeftChild       []int32   `json:"left_child"`
+	RightChild      []int32   `json:"right_child"`
+	LeafValue       []float64 `json:"leaf_value"`
+	SplitGain       []float64 `json:"split_gain,omitempty"`
+	SumHess         []float64 `json:"sum_hess,omitempty"`
+	LeafSumHess     []float64 `json:"leaf_sum_hess,omitempty"`
+	IsCategorical   []bool    `json:"is_categorical,omitempty"`
+	CatOneHot       []bool    `json:"cat_one_hot,omitempty"`
+	CatSmall        []bool    `json:"cat_small,omitempty"`
+	CatBoundaries   []uint32  `json:"cat_boundaries,omitempty"`
+	CatThresholds   []uint32  `json:"cat_thresholds,omitempty"`
+	SplitStrictLess bool      `json:"split_strict_less,omitempty"`
+	XGBCatRight     bool      `json:"xgb_cat_right,omitempty"`
 }
 
 // LeavesLoadResult leaves.json 加载结果。
@@ -118,14 +129,13 @@ func SaveLeavesJSON(w io.Writer, ir *model.ModelIR, objective string) error {
 	return enc.Encode(doc)
 }
 
-// SaveLeavesJSONFile 保存到文件。
+// SaveLeavesJSONFile 原子保存到文件。
 func SaveLeavesJSONFile(path string, ir *model.ModelIR, objective string) error {
-	f, err := os.Create(path)
-	if err != nil {
+	var buf bytes.Buffer
+	if err := SaveLeavesJSON(&buf, ir, objective); err != nil {
 		return err
 	}
-	defer f.Close()
-	return SaveLeavesJSON(f, ir, objective)
+	return fsatomic.WriteFileAtomic(path, buf.Bytes(), 0o644)
 }
 
 // ParseLeavesJSON 解析 leaves.json。
@@ -148,6 +158,9 @@ func ParseLeavesJSON(r io.Reader) (*model.ModelIR, string, error) {
 	}
 	if doc.Model.Forest != nil {
 		ir.Forest = forestFromJSON(doc.Model.Forest)
+		if err := tree.ValidateForestIR(ir.Forest); err != nil {
+			return nil, "", fmt.Errorf("leaves json: invalid forest: %w", err)
+		}
 	}
 	if doc.Model.Linear != nil {
 		ir.Linear = linearFromJSON(doc.Model.Linear)
@@ -170,17 +183,18 @@ func ParseLeavesJSONFile(path string) (*model.ModelIR, string, error) {
 
 func forestToJSON(f *tree.ForestIR) *forestJSON {
 	out := &forestJSON{
-		NumFeatures:     f.NumFeatures,
-		NumOutputGroups: f.NumOutputGroups,
-		BaseScore:       f.BaseScore,
-		BaseScores:      f.BaseScores,
-		AverageOutput:   f.AverageOutput,
-		Name:            f.Name,
-		NumParallelTree: f.NumParallelTree,
-		IterationIndptr: f.IterationIndptr,
-		TreeInfo:        f.TreeInfo,
-		WeightDrop:      f.WeightDrop,
-		Trees:           make([]treeJSON, len(f.Trees)),
+		NumFeatures:       f.NumFeatures,
+		NumOutputGroups:   f.NumOutputGroups,
+		BaseScore:         f.BaseScore,
+		BaseScores:        f.BaseScores,
+		AverageOutput:     f.AverageOutput,
+		SparseMissingZero: f.SparseMissingZero,
+		Name:              f.Name,
+		NumParallelTree:   f.NumParallelTree,
+		IterationIndptr:   f.IterationIndptr,
+		TreeInfo:          f.TreeInfo,
+		WeightDrop:        f.WeightDrop,
+		Trees:             make([]treeJSON, len(f.Trees)),
 	}
 	for i, t := range f.Trees {
 		out.Trees[i] = treeToJSON(&t)
@@ -190,36 +204,45 @@ func forestToJSON(f *tree.ForestIR) *forestJSON {
 
 func treeToJSON(t *tree.TreeIR) treeJSON {
 	return treeJSON{
-		NumLeaves:      t.NumLeaves,
-		NumNodes:       t.NumNodes,
-		MaxDepth:       t.MaxDepth,
-		OutputDim:      t.OutputDim,
-		SplitFeature:   t.SplitFeature,
-		SplitThreshold: t.SplitThreshold,
-		DefaultLeft:    t.DefaultLeft,
-		MissingZero:    t.MissingZero,
-		MissingNan:     t.MissingNan,
-		LeftChild:      t.LeftChild,
-		RightChild:     t.RightChild,
-		LeafValue:      t.LeafValue,
-		SplitGain:      t.SplitGain,
-		SumHess:        t.SumHess,
+		NumLeaves:       t.NumLeaves,
+		NumNodes:        t.NumNodes,
+		MaxDepth:        t.MaxDepth,
+		OutputDim:       t.OutputDim,
+		SplitFeature:    t.SplitFeature,
+		SplitThreshold:  t.SplitThreshold,
+		DefaultLeft:     t.DefaultLeft,
+		MissingZero:     t.MissingZero,
+		MissingNan:      t.MissingNan,
+		LeftChild:       t.LeftChild,
+		RightChild:      t.RightChild,
+		LeafValue:       t.LeafValue,
+		SplitGain:       t.SplitGain,
+		SumHess:         t.SumHess,
+		LeafSumHess:     t.LeafSumHess,
+		IsCategorical:   t.IsCategorical,
+		CatOneHot:       t.CatOneHot,
+		CatSmall:        t.CatSmall,
+		CatBoundaries:   t.CatBoundaries,
+		CatThresholds:   t.CatThresholds,
+		SplitStrictLess: t.SplitStrictLess,
+		XGBCatRight:     t.XGBCatRight,
 	}
 }
 
 func forestFromJSON(f *forestJSON) *tree.ForestIR {
 	out := &tree.ForestIR{
-		NumFeatures:     f.NumFeatures,
-		NumOutputGroups: f.NumOutputGroups,
-		BaseScore:       f.BaseScore,
-		BaseScores:      f.BaseScores,
-		AverageOutput:   f.AverageOutput,
-		Name:            f.Name,
-		NumParallelTree: f.NumParallelTree,
-		IterationIndptr: f.IterationIndptr,
-		TreeInfo:        f.TreeInfo,
-		WeightDrop:      f.WeightDrop,
-		Trees:           make([]tree.TreeIR, len(f.Trees)),
+		NumFeatures:       f.NumFeatures,
+		NumOutputGroups:   f.NumOutputGroups,
+		BaseScore:         f.BaseScore,
+		BaseScores:        f.BaseScores,
+		AverageOutput:     f.AverageOutput,
+		SparseMissingZero: f.SparseMissingZero,
+		Name:              f.Name,
+		NumParallelTree:   f.NumParallelTree,
+		IterationIndptr:   f.IterationIndptr,
+		TreeInfo:          f.TreeInfo,
+		WeightDrop:        f.WeightDrop,
+		Trees:             make([]tree.TreeIR, len(f.Trees)),
 	}
 	for i, t := range f.Trees {
 		out.Trees[i] = treeFromJSON(&t)
@@ -229,20 +252,28 @@ func forestFromJSON(f *forestJSON) *tree.ForestIR {
 
 func treeFromJSON(t *treeJSON) tree.TreeIR {
 	return tree.TreeIR{
-		NumLeaves:      t.NumLeaves,
-		NumNodes:       t.NumNodes,
-		MaxDepth:       t.MaxDepth,
-		OutputDim:      t.OutputDim,
-		SplitFeature:   t.SplitFeature,
-		SplitThreshold: t.SplitThreshold,
-		DefaultLeft:    t.DefaultLeft,
-		MissingZero:    t.MissingZero,
-		MissingNan:     t.MissingNan,
-		LeftChild:      t.LeftChild,
-		RightChild:     t.RightChild,
-		LeafValue:      t.LeafValue,
-		SplitGain:      t.SplitGain,
-		SumHess:        t.SumHess,
+		NumLeaves:       t.NumLeaves,
+		NumNodes:        t.NumNodes,
+		MaxDepth:        t.MaxDepth,
+		OutputDim:       t.OutputDim,
+		SplitFeature:    t.SplitFeature,
+		SplitThreshold:  t.SplitThreshold,
+		DefaultLeft:     t.DefaultLeft,
+		MissingZero:     t.MissingZero,
+		MissingNan:      t.MissingNan,
+		LeftChild:       t.LeftChild,
+		RightChild:      t.RightChild,
+		LeafValue:       t.LeafValue,
+		SplitGain:       t.SplitGain,
+		SumHess:         t.SumHess,
+		LeafSumHess:     t.LeafSumHess,
+		IsCategorical:   t.IsCategorical,
+		CatOneHot:       t.CatOneHot,
+		CatSmall:        t.CatSmall,
+		CatBoundaries:   t.CatBoundaries,
+		CatThresholds:   t.CatThresholds,
+		SplitStrictLess: t.SplitStrictLess,
+		XGBCatRight:     t.XGBCatRight,
 	}
 }
 

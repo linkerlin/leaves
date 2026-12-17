@@ -1,5 +1,7 @@
 package tree
 
+import "github.com/linkerlin/leaves/v2/predict"
+
 // Backend 表示推理后端类型。
 type Backend int
 
@@ -14,43 +16,9 @@ const (
 	BackendAuto Backend = 99
 )
 
-// Engine 是树推理的可插拔后端接口。
+// Engine 是树推理的可插拔后端接口（与 predict.Engine 同义别名）。
 // 实现：NativeEngine（golden）、BornEngine（Born 张量加速）。
-type Engine interface {
-	PredictDense(
-		vals []float64, nrows int, ncols int,
-		predictions []float64,
-		nEstimators int,
-	) error
-
-	PredictCSR(
-		indptr []int, cols []int, vals []float64,
-		predictions []float64,
-		nEstimators int,
-	) error
-
-	PredictSingle(fvals []float64, nEstimators int) float64
-
-	Predict(fvals []float64, nEstimators int, predictions []float64) error
-
-	PredictLeafIndicesDense(
-		vals []float64, nrows int, ncols int,
-		predictions []float64,
-	) error
-
-	PredictLeafIndicesCSR(
-		indptr []int, cols []int, vals []float64,
-		predictions []float64,
-	) error
-
-	NOutputGroups() int
-	NRawOutputGroups() int
-	NFeatures() int
-	NEstimators() int
-	NLeaves() []int
-	Name() string
-	Close() error
-}
+type Engine = predict.Engine
 
 // Factory 引擎构造函数类型。
 type Factory func(forest *ForestIR, transform TransformFn) (Engine, error)

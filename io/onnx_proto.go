@@ -1,7 +1,11 @@
 package io
 
-// 极小 protobuf wire 读写，仅服务 ONNX TreeEnsemble 子集（LIB-10）。
-// 不依赖 google.golang.org/protobuf / 完整 ONNX 运行时。
+// 极小 protobuf wire 读写，仅服务 ONNX TreeEnsemble 子集（LIB-10 / ONNX-2）。
+// 严格遵循标准 onnx.proto3 字段号：
+//   ModelProto: 1=ir_version, 7=graph, 8=opset_import
+//   GraphProto: 1=node, 2=name, 11=input, 12=output
+//   NodeProto:  1=input, 2=output, 3=name, 4=op_type, 5=attribute, 7=domain
+//   AttributeProto: 1=name, 2=f, 3=i, 4=s, 7=floats, 8=ints, 9=strings, 20=type
 
 import (
 	"encoding/binary"
@@ -98,7 +102,7 @@ func (r *pbReader) skip(wire int) error {
 		if err != nil {
 			return err
 		}
-		if r.remaining() < int(n) {
+		if n > uint64(r.remaining()) {
 			return fmt.Errorf("protobuf: truncated bytes")
 		}
 		r.i += int(n)
@@ -125,7 +129,7 @@ func (r *pbReader) readBytes() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if r.remaining() < int(n) {
+	if n > uint64(r.remaining()) {
 		return nil, fmt.Errorf("protobuf: truncated bytes payload")
 	}
 	out := r.b[r.i : r.i+int(n)]
@@ -150,14 +154,26 @@ func (r *pbReader) readFloat32() (float32, error) {
 	return math.Float32frombits(u), nil
 }
 
-// parseAttribute 解析 ONNX AttributeProto 子集。
+// onnxAttr 解析标准 ONNX AttributeProto。
 type onnxAttr struct {
 	name    string
 	i       int64
 	f       float32
+	s       string
+	hasS    bool
 	floats  []float64
 	ints    []int64
 	strings []string
+}
+
+func (a onnxAttr) stringValue() string {
+	if a.hasS {
+		return a.s
+	}
+	if len(a.strings) > 0 {
+		return a.strings[0]
+	}
+	return ""
 }
 
 func parseONNXAttribute(data []byte) (onnxAttr, error) {
@@ -171,32 +187,38 @@ func parseONNXAttribute(data []byte) (onnxAttr, error) {
 		switch {
 		case field == 1 && wire == wireBytes: // name
 			a.name, err = r.readString()
-		case field == 8 && wire == wireVarint: // i
-			var v uint64
-			v, err = r.readVarint()
-			a.i = int64(v)
-		case field == 9 && wire == wire32: // f
+		case field == 2 && wire == wire32: // f (FLOAT)
 			var f float32
 			f, err = r.readFloat32()
 			a.f = f
-		case field == 10 && wire == wire32: // floats (unpacked)
+		case field == 3 && wire == wireVarint: // i (INT)
+			var v uint64
+			v, err = r.readVarint()
+			a.i = int64(v)
+		case field == 4 && wire == wireBytes: // s (STRING)
+			a.s, err = r.readString()
+			a.hasS = true
+		case field == 7 && wire == wire32: // floats (unpacked)
 			var f float32
 			f, err = r.readFloat32()
 			a.floats = append(a.floats, float64(f))
-		case field == 10 && wire == wireBytes: // floats packed
+		case field == 7 && wire == wireBytes: // floats (packed)
 			var raw []byte
 			raw, err = r.readBytes()
 			if err == nil {
-				for j := 0; j+4 <= len(raw); j += 4 {
+				if len(raw)%4 != 0 {
+					return a, fmt.Errorf("protobuf: invalid packed floats len %d", len(raw))
+				}
+				for j := 0; j < len(raw); j += 4 {
 					u := binary.LittleEndian.Uint32(raw[j : j+4])
 					a.floats = append(a.floats, float64(math.Float32frombits(u)))
 				}
 			}
-		case field == 11 && wire == wireVarint: // ints unpacked
+		case field == 8 && wire == wireVarint: // ints (unpacked)
 			var v uint64
 			v, err = r.readVarint()
 			a.ints = append(a.ints, int64(v))
-		case field == 11 && wire == wireBytes: // ints packed
+		case field == 8 && wire == wireBytes: // ints (packed)
 			var raw []byte
 			raw, err = r.readBytes()
 			if err == nil {
@@ -210,7 +232,7 @@ func parseONNXAttribute(data []byte) (onnxAttr, error) {
 					a.ints = append(a.ints, int64(v))
 				}
 			}
-		case field == 12 && wire == wireBytes: // strings
+		case field == 9 && wire == wireBytes: // strings (STRINGS)
 			var s string
 			s, err = r.readString()
 			a.strings = append(a.strings, s)
@@ -241,9 +263,7 @@ func parseONNXNode(data []byte) (onnxNode, error) {
 		switch {
 		case field == 4 && wire == wireBytes: // op_type
 			n.opType, err = r.readString()
-		case field == 5 && wire == wireBytes: // domain
-			n.domain, err = r.readString()
-		case field == 6 && wire == wireBytes: // attribute
+		case field == 5 && wire == wireBytes: // attribute
 			var raw []byte
 			raw, err = r.readBytes()
 			if err == nil {
@@ -253,6 +273,8 @@ func parseONNXNode(data []byte) (onnxNode, error) {
 					n.attrs[a.name] = a
 				}
 			}
+		case field == 7 && wire == wireBytes: // domain
+			n.domain, err = r.readString()
 		default:
 			err = r.skip(wire)
 		}

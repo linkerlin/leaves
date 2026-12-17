@@ -3,7 +3,6 @@ package prep
 import (
 	"fmt"
 	"sort"
-	"time"
 
 	"github.com/linkerlin/leaves/v2/recsys"
 	"github.com/linkerlin/leaves/v2/recsys/contract"
@@ -71,7 +70,7 @@ func RunTimeSplit(w recsys.Workspace, ds synth.Dataset, cfg split.TimeConfig) (R
 		if r.Time.IsZero() {
 			return Result{}, fmt.Errorf("prep: time-split requires UTC timestamps on all interactions (row %d user=%s item=%s missing); fill Time or use user split", i, r.User, r.Item)
 		}
-		if r.Time.Location() != time.UTC {
+		if _, off := r.Time.Zone(); off != 0 {
 			return Result{}, fmt.Errorf("prep: interaction time must be UTC (row %d got %s)", i, r.Time.Location())
 		}
 		events[i] = contract.InteractionEvent{
@@ -184,6 +183,15 @@ func dedupeLatest(rows []recsys.Interaction) ([]recsys.Interaction, int) {
 	for _, v := range best {
 		out = append(out, v)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].User != out[j].User {
+			return out[i].User < out[j].User
+		}
+		if out[i].Item != out[j].Item {
+			return out[i].Item < out[j].Item
+		}
+		return out[i].Score > out[j].Score
+	})
 	return out, dropped
 }
 

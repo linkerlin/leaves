@@ -2,6 +2,8 @@ package objective
 
 import (
 	"math"
+
+	"github.com/linkerlin/leaves/v2/util"
 )
 
 // Func 目标函数：梯度 / Hessian（逐样本）。
@@ -17,7 +19,16 @@ type SquaredError struct{}
 func (SquaredError) Name() string { return "reg:squarederror" }
 
 func (SquaredError) GradHess(pred, label, weight float64) (float64, float64) {
+	if weight <= 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
+		return 0, 0
+	}
+	if math.IsNaN(pred) || math.IsInf(pred, 0) {
+		pred = 0
+	}
 	g := (pred - label) * weight
+	if math.IsNaN(g) || math.IsInf(g, 0) {
+		return 0, 0
+	}
 	return g, weight
 }
 
@@ -43,11 +54,20 @@ type BinaryLogistic struct{}
 func (BinaryLogistic) Name() string { return "binary:logistic" }
 
 func (BinaryLogistic) GradHess(pred, label, weight float64) (float64, float64) {
-	p := sigmoid(pred)
+	if weight <= 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
+		return 0, 0
+	}
+	if math.IsNaN(pred) || math.IsInf(pred, 0) {
+		pred = 0
+	}
+	p := util.Sigmoid(pred)
 	g := (p - label) * weight
 	h := p * (1 - p) * weight
-	if h < 1e-16 {
+	if math.IsNaN(h) || math.IsInf(h, 0) || h < 1e-16 {
 		h = 1e-16
+	}
+	if math.IsNaN(g) || math.IsInf(g, 0) {
+		g = 0
 	}
 	return g, h
 }
@@ -68,15 +88,6 @@ func (BinaryLogistic) InitialPred(labels []float64, weights []float64) float64 {
 		return 0
 	}
 	return math.Log((posW / totalW) / (1 - posW/totalW))
-}
-
-func sigmoid(x float64) float64 {
-	if x >= 0 {
-		z := math.Exp(-x)
-		return 1 / (1 + z)
-	}
-	z := math.Exp(x)
-	return z / (1 + z)
 }
 
 // ByName 解析目标函数名。

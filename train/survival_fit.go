@@ -14,7 +14,9 @@ func (l *Learner) fitSurvival(dm data.Matrix, survObj objective.SurvivalFunc) er
 	if err := l.initBooster(dm, labels); err != nil {
 		return err
 	}
-	l.metricHistory = nil
+	if l.resumeFromRound == 0 {
+		l.metricHistory = nil
+	}
 
 	preds := make([]float64, n)
 	grad := make([]float64, n)
@@ -23,7 +25,7 @@ func (l *Learner) fitSurvival(dm data.Matrix, survObj objective.SurvivalFunc) er
 
 	for round := l.resumeFromRound; round < l.cfg.NumRound; round++ {
 		l.onRoundStart(round)
-		l.predictMarginsInternal(dm, preds, false)
+		l.predictTrainRoundMargins(dm, preds)
 		var err error
 		if intervals, ok := data.AFTIntervalsOf(dm); ok {
 			aft, isAFT := objective.IsAFT(l.obj)
@@ -38,44 +40,23 @@ func (l *Learner) fitSurvival(dm data.Matrix, survObj objective.SurvivalFunc) er
 			return err
 		}
 		l.booster.Boost(dm, grad, hess)
-		var trainMetric float64
-		var metricOK bool
-		if l.metric != nil {
-			l.predictMarginsInternal(dm, evalPreds, false)
-			metricLabels, metricPreds := metricInputs(l.cfg, labels, evalPreds, 1)
-			if v, err := evaluateTrainMetric(l, metricLabels, metricPreds, dm); err == nil {
-				l.metricHistory = append(l.metricHistory, v)
-				trainMetric = v
-				metricOK = true
-			}
-		}
-		var evalMetric float64
-		var evalMetricOK bool
-		if l.cfg.EvalSet != nil {
-			if score, err := evalMetricOnSet(l, l.cfg.EvalSet); err == nil {
-				evalMetric = score
-				evalMetricOK = true
-			}
-		}
-		if err := l.onRoundEnd(round, trainMetric, metricOK, evalMetric, evalMetricOK); err != nil {
+		stop, err := l.finishRound(dm, labels, round, evalPreds, 1)
+		if err != nil {
 			return err
 		}
-		if l.cfg.EvalSet != nil && l.cfg.EarlyStop != nil && evalMetricOK {
-			if l.cfg.EarlyStop.update(evalMetric, round+1) {
-				break
-			}
-		}
-		if l.cfg.CheckpointEvery > 0 && l.cfg.CheckpointPath != "" && (round+1)%l.cfg.CheckpointEvery == 0 {
-			_ = SaveCheckpointFile(l.cfg.CheckpointPath, round+1, l)
+		if stop {
+			break
 		}
 	}
 	return nil
 }
 
-// FitSurvival 显式生存分析训练入口。
+// FitSurvival 显式生存分析训练入口（支持 survival:cox 与 survival:aft）。
 func FitSurvival(cfg Config, dm data.Matrix) (*Learner, error) {
-	if cfg.Objective != ObjectiveSurvivalCox {
+	if cfg.Objective == "" {
 		cfg.Objective = ObjectiveSurvivalCox
+	} else if cfg.Objective != ObjectiveSurvivalCox && cfg.Objective != ObjectiveSurvivalAFT {
+		return nil, fmt.Errorf("train: FitSurvival requires survival objective, got %q", cfg.Objective)
 	}
 	learner, err := NewLearner(cfg)
 	if err != nil {

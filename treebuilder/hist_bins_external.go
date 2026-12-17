@@ -21,24 +21,23 @@ func BuildGlobalHistBinsExternal(em data.ExternalMemoryMatrix, maxBin int, feats
 		byFeat: make([]FeatureBins, ncols),
 		rowBin: make([][]int32, ncols),
 	}
-	n := dm.NumRow()
-	row := make([]float64, ncols)
 	for _, f := range feats {
 		if f < 0 || f >= ncols {
 			continue
 		}
 		vals := extractFeatureColumn(dm, f)
-		cuts, numBins := histCutPoints(vals, maxBin)
-		out.byFeat[f] = FeatureBins{Cuts: cuts, NumBins: numBins}
-		if numBins <= 1 {
+		cuts, numBins, st := histCutPointsWithStats(vals, maxBin)
+		out.byFeat[f] = FeatureBins{
+			Cuts:     cuts,
+			NumBins:  numBins,
+			MaxVal:   st.maxVal,
+			HasNaN:   st.hasNaN,
+			HasValid: st.hasValid,
+		}
+		if numBins <= 1 && (!st.hasNaN || !st.hasValid) {
 			continue
 		}
-		bins := make([]int32, n)
-		for i := 0; i < n; i++ {
-			_ = dm.Row(i, row)
-			bins[i] = int32(valueToBinCuts(row[f], cuts))
-		}
-		out.rowBin[f] = bins
+		out.rowBin[f] = computeRowBins(vals, cuts)
 	}
 	return out
 }

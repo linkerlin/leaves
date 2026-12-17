@@ -1,15 +1,20 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/linkerlin/leaves/v2/internal/fsatomic"
 	"github.com/linkerlin/leaves/v2/recsys"
 	"github.com/linkerlin/leaves/v2/recsys/contract"
 	"github.com/linkerlin/leaves/v2/recsys/deal"
@@ -36,6 +41,9 @@ func parseFlags(fs *flag.FlagSet, args []string) error {
 	cleaned := stripControlGlobalFlags(args)
 	if err := fs.Parse(cleaned); err != nil {
 		return usageErr("flag 解析失败: %v", err)
+	}
+	if fs.NArg() > 0 {
+		return usageErr("存在未识别的位置参数: %v", fs.Args())
 	}
 	return nil
 }
@@ -200,7 +208,11 @@ func cmdSnapshot(args []string) error {
 	if err := tsvio.WriteJSON(*out, snap); err != nil {
 		return err
 	}
-	fmt.Printf("快照 %s 已写 %s（%d 输入文件指纹）\n", snap.SnapshotID, *out, len(snap.InputFiles))
+	if controlJSONOutput {
+		printJSON("snapshot", snap)
+	} else {
+		fmt.Printf("快照 %s 已写 %s（%d 输入文件指纹）\n", snap.SnapshotID, *out, len(snap.InputFiles))
+	}
 	return nil
 }
 
@@ -245,24 +257,27 @@ func cmdSplit(args []string) error {
 	if err := split.CheckLeakage(train, vs); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(*outDir, 0o755); err != nil {
-		return err
-	}
-	for name, rows := range map[string][]contract.InteractionEvent{"train.jsonl": train, "val.jsonl": val, "test.jsonl": test} {
-		if err := contract.WriteJSONL(filepath.Join(*outDir, name), rows); err != nil {
-			return err
-		}
-	}
 	report := map[string]any{
 		"train": len(train), "val": len(val), "test": len(test),
 		"gap_dropped": len(events) - len(train) - len(val) - len(test),
 		"leakage_ok":  true,
 	}
-	if err := tsvio.WriteJSON(filepath.Join(*outDir, "split_report.json"), report); err != nil {
+	if err := fsatomic.StageDir(*outDir, func(stageDir string) error {
+		for name, rows := range map[string][]contract.InteractionEvent{"train.jsonl": train, "val.jsonl": val, "test.jsonl": test} {
+			if err := contract.WriteJSONL(filepath.Join(stageDir, name), rows); err != nil {
+				return err
+			}
+		}
+		return tsvio.WriteJSON(filepath.Join(stageDir, "split_report.json"), report)
+	}); err != nil {
 		return err
 	}
-	fmt.Printf("时间切分: train=%d val=%d test=%d gap=%d（泄漏检查通过）\n",
-		len(train), len(val), len(test), len(events)-len(train)-len(val)-len(test))
+	if controlJSONOutput {
+		printJSON("split_report", report)
+	} else {
+		fmt.Printf("时间切分: train=%d val=%d test=%d gap=%d（泄漏检查通过）\n",
+			len(train), len(val), len(test), len(events)-len(train)-len(val)-len(test))
+	}
 	return nil
 }
 
@@ -323,8 +338,12 @@ func cmdEval(args []string) error {
 	if err := eval.WriteReport(*out, report); err != nil {
 		return err
 	}
-	fmt.Printf("评估 %s: purpose=%s status=%s（%d 指标, %d 门禁）\n",
-		*out, report.Purpose, report.Status, len(report.Metrics), len(report.Gates))
+	if controlJSONOutput {
+		printJSON("evaluation", report)
+	} else {
+		fmt.Printf("评估 %s: purpose=%s status=%s（%d 指标, %d 门禁）\n",
+			*out, report.Purpose, report.Status, len(report.Metrics), len(report.Gates))
+	}
 	return nil
 }
 
@@ -339,6 +358,7 @@ func cmdFromDeal(args []string) error {
 	occurredAt := fs.String("occurred-at", "", "决策时间 RFC3339")
 	featureHash := fs.String("feature-schema-hash", "", "特征指纹；缺省从 items.tsv 推导")
 	candidateSetID := fs.String("candidate-set-id", "", "候选集 ID；缺省 cs-<工作区名>")
+	batchID := fs.String("batch-id", "", "批次 ID（缺省按时间与版本指纹生成，避免重跑 ID 冲突）")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -370,15 +390,25 @@ func cmdFromDeal(args []string) error {
 		*candidateSetID = "cs-" + filepath.Base(w.Root)
 	}
 
+	bid := strings.TrimSpace(*batchID)
+	if bid == "" {
+		sum := sha256.Sum256([]byte(at.UTC().Format(time.RFC3339Nano) + "\x00" + *modelVersion + "\x00" + *policyVersion + "\x00" + *candidateSetID))
+		bid = at.UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(sum[:4])
+	}
+
 	lg, err := ledger.Open(*ledgerPath)
 	if err != nil {
 		return err
 	}
 	deckByUser, logByUser := groupDeal(dealRows, logs)
 	users := sortedKeys(deckByUser)
+	decisions := make([]contract.DecisionEvent, 0, len(users))
+	decisionIDs := make([]string, 0, len(users))
 	for _, u := range users {
+		decID := fmt.Sprintf("dec-%s-%s", bid, u)
+		reqID := fmt.Sprintf("req-%s-%s", bid, u)
 		ev, err := ledger.DecisionFromDeal(u, deckByUser[u], logByUser[u], ledger.DecisionMeta{
-			DecisionID: "dec-" + u, RequestID: "req-" + u, SubjectID: u,
+			DecisionID: decID, RequestID: reqID, SubjectID: u,
 			OccurredAt: at, ModelVersion: *modelVersion,
 			FeatureSchemaHash: *featureHash, CandidateSetID: *candidateSetID,
 			PolicyVersion: *policyVersion,
@@ -386,11 +416,23 @@ func cmdFromDeal(args []string) error {
 		if err != nil {
 			return err
 		}
-		if err := lg.AppendDecision(ev); err != nil {
-			return err
-		}
+		decisions = append(decisions, ev)
+		decisionIDs = append(decisionIDs, decID)
 	}
-	fmt.Printf("账本 %s 追加 %d 条决策（%d 用户）\n", *ledgerPath, len(users), len(users))
+	if err := lg.AppendDecisions(decisions); err != nil {
+		return err
+	}
+	if controlJSONOutput {
+		printJSON("from_deal", map[string]any{
+			"ledger":       *ledgerPath,
+			"batch_id":     bid,
+			"decisions":    len(users),
+			"users":        len(users),
+			"decision_ids": decisionIDs,
+		})
+	} else {
+		fmt.Printf("账本 %s 追加 %d 条决策（%d 用户，batch=%s）\n", *ledgerPath, len(users), len(users), bid)
+	}
 	return nil
 }
 
@@ -410,29 +452,41 @@ func cmdAppend(args []string, kind string) error {
 	if err != nil {
 		return err
 	}
+	appended := 0
 	switch kind {
 	case "exposure":
 		rows, err := contract.ReadJSONL[contract.ExposureEvent](*in)
 		if err != nil {
 			return err
 		}
-		for i := range rows {
-			if err := lg.AppendExposure(rows[i]); err != nil {
-				return fmt.Errorf("第 %d 行: %w", i+1, err)
-			}
+		if err := lg.AppendExposures(rows); err != nil {
+			return err
 		}
-		fmt.Printf("追加 %d 条曝光\n", len(rows))
+		appended = len(rows)
 	case "feedback":
 		rows, err := contract.ReadJSONL[contract.FeedbackEvent](*in)
 		if err != nil {
 			return err
 		}
-		for i := range rows {
-			if err := lg.AppendFeedback(rows[i]); err != nil {
-				return fmt.Errorf("第 %d 行: %w", i+1, err)
-			}
+		if err := lg.AppendFeedbacks(rows); err != nil {
+			return err
 		}
-		fmt.Printf("追加 %d 条反馈\n", len(rows))
+		appended = len(rows)
+	default:
+		return usageErr("未知 append 类型 %q", kind)
+	}
+	if controlJSONOutput {
+		printJSON("append_"+kind, map[string]any{
+			"ledger":   *ledgerPath,
+			"kind":     kind,
+			"appended": appended,
+		})
+	} else {
+		if kind == "exposure" {
+			fmt.Printf("追加 %d 条曝光\n", appended)
+		} else {
+			fmt.Printf("追加 %d 条反馈\n", appended)
+		}
 	}
 	return nil
 }
@@ -447,6 +501,7 @@ func cmdReplay(args []string) error {
 	window := fs.String("window", "24h", "归因窗时长（如 24h、30m）")
 	negative := fs.String("negative", "impressed_no_feed", "负样本策略 none|impressed_no_feed")
 	positiveThreshold := fs.Float64("positive-threshold", 0, "正样本阈值（0=反馈值>0 即正）")
+	asOfStr := fs.String("as-of", "", "观测截止时间 RFC3339（可选，防右删失偏差）")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -456,9 +511,22 @@ func cmdReplay(args []string) error {
 		return usageErr("-window 需时长（如 24h）: %v", err)
 	}
 	cfg := replay.Config{AttributionWindow: d, NegativePolicy: *negative}
-	if *positiveThreshold != 0 {
+	hasPositiveThresh := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "positive-threshold" {
+			hasPositiveThresh = true
+		}
+	})
+	if hasPositiveThresh {
 		v := *positiveThreshold
 		cfg.PositiveThreshold = &v
+	}
+	if *asOfStr != "" {
+		t, err := parseTime("-as-of", *asOfStr)
+		if err != nil {
+			return err
+		}
+		cfg.AsOf = t
 	}
 	lg, err := ledger.Open(*ledgerPath)
 	if err != nil {
@@ -474,8 +542,16 @@ func cmdReplay(args []string) error {
 	if err := replay.WriteReport(*report, rep); err != nil {
 		return err
 	}
-	fmt.Printf("回放: 正=%d 负=%d（迟到=%d 孤立=%d）→ %s\n",
-		rep.Positives, rep.Negatives, rep.LateFeedback, rep.OrphanFeedback, *out)
+	if controlJSONOutput {
+		printJSON("replay_report", map[string]any{
+			"out":         *out,
+			"report_path": *report,
+			"report":      rep,
+		})
+	} else {
+		fmt.Printf("回放: 正=%d 负=%d（迟到=%d 孤立=%d 右删失=%d）→ %s\n",
+			rep.Positives, rep.Negatives, rep.LateFeedback, rep.OrphanFeedback, rep.RightCensored, *out)
+	}
 	return nil
 }
 
@@ -489,6 +565,7 @@ func cmdMonitor(args []string) error {
 	winEnd := fs.String("window-end", "", "窗口终点 RFC3339")
 	thresholdsPath := fs.String("thresholds", "", "monitor.Threshold JSON 数组")
 	triggersPath := fs.String("triggers", "", "monitor.Trigger JSON 数组")
+	triggerStatePath := fs.String("state", "", "触发器状态持久化 JSON 路径（可选）")
 	out := fs.String("out", "monitor_report.json", "输出 monitor_report.json")
 	fired := fs.String("fired", "fired.jsonl", "触发动作输出 JSONL")
 	deckSize := fs.Int("deck-size", 10, "发牌 deck 大小")
@@ -526,11 +603,15 @@ func cmdMonitor(args []string) error {
 		if err := readJSON(*thresholdsPath, &ths); err != nil {
 			return err
 		}
+		if err := monitor.ValidateThresholds(ths); err != nil {
+			return err
+		}
 	}
 	rep := monitor.BuildReport(lg, start, end, deals, *deckSize, *maxSameTag, len(catalog), ths)
 	if err := monitor.WriteReport(*out, rep); err != nil {
 		return err
 	}
+	var firedEvents []monitor.Fired
 	if *triggersPath != "" {
 		var rules []monitor.Trigger
 		if err := readJSON(*triggersPath, &rules); err != nil {
@@ -540,13 +621,43 @@ func cmdMonitor(args []string) error {
 		if err != nil {
 			return err
 		}
-		firedEvents := ts.Evaluate(rep, end)
-		if err := contract.WriteJSONL(*fired, firedEvents); err != nil {
+		evalAndSave := func() error {
+			if *triggerStatePath != "" {
+				if err := ts.LoadState(*triggerStatePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
+			firedEvents = ts.Evaluate(rep, end)
+			if err := contract.WriteJSONL(*fired, firedEvents); err != nil {
+				return err
+			}
+			if *triggerStatePath != "" {
+				if err := ts.SaveState(*triggerStatePath); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if *triggerStatePath != "" {
+			if err := fsatomic.WithFileLock(*triggerStatePath+".lock", evalAndSave); err != nil {
+				return err
+			}
+		} else if err := evalAndSave(); err != nil {
 			return err
 		}
-		fmt.Printf("触发器: %d 条触发 → %s\n", len(firedEvents), *fired)
+		if !controlJSONOutput {
+			fmt.Printf("触发器: %d 条触发 → %s\n", len(firedEvents), *fired)
+		}
 	}
-	fmt.Printf("监控 %s: overall=%s（%d 指标）\n", *out, rep.Overall, len(rep.Metrics))
+	if controlJSONOutput {
+		printJSON("monitor_report", map[string]any{
+			"out":    *out,
+			"fired":  firedEvents,
+			"report": rep,
+		})
+	} else {
+		fmt.Printf("监控 %s: overall=%s（%d 指标）\n", *out, rep.Overall, len(rep.Metrics))
+	}
 	return nil
 }
 
@@ -565,6 +676,7 @@ func cmdRelease(args []string) error {
 	releaseID := fs.String("release-id", "", "candidate 用：release ID")
 	evaluation := fs.String("evaluation", "evaluation.json", "candidate 用：evaluation.json")
 	model := fs.String("model", "", "candidate 用：模型文件路径（hash 校验）")
+	expectedModelSHA := fs.String("expected-model-sha256", "", "candidate 用：可选期望模型 sha256（与文件校验一致）")
 	runID := fs.String("run-id", "", "candidate 用：训练 run ID")
 	snapshotID := fs.String("snapshot-id", "", "candidate 用：快照 ID")
 	policyVersion := fs.String("policy-version", "", "candidate 用：策略版本")
@@ -586,116 +698,160 @@ func cmdRelease(args []string) error {
 		at = t
 	}
 
-	var m *release.Machine
-	if b, err := os.ReadFile(*statePath); err == nil {
-		var ms release.MachineState
-		if err := json.Unmarshal(b, &ms); err != nil {
-			return fmt.Errorf("状态文件 %s 解析失败: %w", *statePath, err)
-		}
-		m, err = release.FromState(ms)
-		if err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-
-	switch *action {
-	case "candidate":
-		if m != nil {
-			return fmt.Errorf("状态文件 %s 已存在（candidate 需全新 release）", *statePath)
-		}
-		if *releaseID == "" || *runID == "" || *snapshotID == "" || *policyVersion == "" || *model == "" {
-			return usageErr("candidate 需要 -release-id/-run-id/-snapshot-id/-policy-version/-model")
-		}
-		var er evalReportFile
-		if err := readJSON(*evaluation, &er); err != nil {
-			return err
-		}
-		modelHash, err := contract.HashFile(*model)
-		if err != nil {
-			return err
-		}
-		ev := contract.ReleaseEvidence{
-			ReleaseID: *releaseID, ModelSHA256: modelHash,
-			RunID: *runID, SnapshotID: *snapshotID, PolicyVersion: *policyVersion,
-			OfflineMetrics: er.Metrics, Gates: er.Gates, CreatedAt: at,
-		}
-		m = release.NewMachine(*releaseID)
-		if *lastKnownGood != "" {
-			if err := m.SetLastKnownGood(*lastKnownGood); err != nil {
+	var (
+		promoteReq  *release.PromoteRequest
+		rollbackReq *release.RollbackRequest
+		statusOnly  bool
+		statusEmpty bool
+		finalState  release.MachineState
+		relID       string
+	)
+	if err := fsatomic.WithFileLock(*statePath+".lock", func() error {
+		var m *release.Machine
+		if b, err := os.ReadFile(*statePath); err == nil {
+			var ms release.MachineState
+			if err := json.Unmarshal(b, &ms); err != nil {
+				return fmt.Errorf("状态文件 %s 解析失败: %w", *statePath, err)
+			}
+			m, err = release.FromState(ms)
+			if err != nil {
 				return err
 			}
-		}
-		if err := m.ToCandidate(ev, *model, at); err != nil {
+		} else if !os.IsNotExist(err) {
 			return err
 		}
-	case "approve":
-		if m == nil {
-			return usageErr("无状态文件 %s，先跑 candidate", *statePath)
-		}
-		if err := m.Approve(*approver, at); err != nil {
-			return err
-		}
-	case "confirm-promote":
-		if m == nil {
-			return usageErr("无状态文件 %s，先跑 candidate", *statePath)
-		}
-		if err := m.ConfirmPromoted(at); err != nil {
-			return err
-		}
-		ev := m.Evidence()
-		req := release.PromoteRequest{
-			ReleaseID: m.ReleaseID, ModelVersion: *modelVersion, ModelSHA256: ev.ModelSHA256,
-		}
-		printJSON("promote_request", req)
-	case "observe":
-		if m == nil {
-			return usageErr("无状态文件 %s，先跑 candidate", *statePath)
-		}
-		if err := m.Observe(at); err != nil {
-			return err
-		}
-	case "retrain":
-		if m == nil {
-			return usageErr("无状态文件 %s，先跑 candidate", *statePath)
-		}
-		if err := m.RequestRetrain(*reason, at); err != nil {
-			return err
-		}
-	case "rollback":
-		if m == nil {
-			return usageErr("无状态文件 %s，先跑 candidate", *statePath)
-		}
-		req, err := m.RequestRollback(*reason, at)
-		if err != nil {
-			return err
-		}
-		printJSON("rollback_request", req)
-	case "retire":
-		if m == nil {
-			return usageErr("无状态文件 %s，先跑 candidate", *statePath)
-		}
-		if err := m.Retire(*reason, at); err != nil {
-			return err
-		}
-	case "status":
-		if m == nil {
-			fmt.Printf("无状态文件 %s（exploratory 之前）\n", *statePath)
-			return nil
-		}
-		printJSON("release_state", m.Export())
-		return nil
-	default:
-		return usageErr("未知 -action %q（candidate|approve|confirm-promote|observe|retrain|rollback|retire|status）", *action)
-	}
 
-	st := m.Export()
-	if err := tsvio.WriteJSON(*statePath, st); err != nil {
+		switch *action {
+		case "candidate":
+			if m != nil {
+				return fmt.Errorf("状态文件 %s 已存在（candidate 需全新 release）", *statePath)
+			}
+			if *releaseID == "" || *runID == "" || *snapshotID == "" || *policyVersion == "" || *model == "" {
+				return usageErr("candidate 需要 -release-id/-run-id/-snapshot-id/-policy-version/-model")
+			}
+			var er evalReportFile
+			if err := readJSON(*evaluation, &er); err != nil {
+				return err
+			}
+			modelHash, err := contract.HashFile(*model)
+			if err != nil {
+				return err
+			}
+			if exp := strings.TrimSpace(*expectedModelSHA); exp != "" && !strings.EqualFold(exp, modelHash) {
+				return fmt.Errorf("release: model sha256 mismatch: expected %s got %s", exp, modelHash)
+			}
+			ev := contract.ReleaseEvidence{
+				ReleaseID: *releaseID, ModelSHA256: modelHash,
+				RunID: *runID, SnapshotID: *snapshotID, PolicyVersion: *policyVersion,
+				OfflineMetrics: er.Metrics, Gates: er.Gates, CreatedAt: at,
+			}
+			m = release.NewMachine(*releaseID)
+			if *lastKnownGood != "" {
+				if err := m.SetLastKnownGood(*lastKnownGood); err != nil {
+					return err
+				}
+			}
+			if err := m.ToCandidate(ev, *model, at); err != nil {
+				return err
+			}
+		case "approve":
+			if m == nil {
+				return usageErr("无状态文件 %s，先跑 candidate", *statePath)
+			}
+			if err := m.Approve(*approver, at); err != nil {
+				return err
+			}
+		case "confirm-promote":
+			if m == nil {
+				return usageErr("无状态文件 %s，先跑 candidate", *statePath)
+			}
+			if err := m.ConfirmPromoted(at); err != nil {
+				return err
+			}
+			ev := m.Evidence()
+			req := release.PromoteRequest{
+				ReleaseID: m.ReleaseID, ModelVersion: *modelVersion, ModelSHA256: ev.ModelSHA256,
+			}
+			promoteReq = &req
+		case "observe":
+			if m == nil {
+				return usageErr("无状态文件 %s，先跑 candidate", *statePath)
+			}
+			if err := m.Observe(at); err != nil {
+				return err
+			}
+		case "retrain":
+			if m == nil {
+				return usageErr("无状态文件 %s，先跑 candidate", *statePath)
+			}
+			if err := m.RequestRetrain(*reason, at); err != nil {
+				return err
+			}
+		case "rollback":
+			if m == nil {
+				return usageErr("无状态文件 %s，先跑 candidate", *statePath)
+			}
+			req, err := m.RequestRollback(*reason, at)
+			if err != nil {
+				return err
+			}
+			rollbackReq = &req
+		case "retire":
+			if m == nil {
+				return usageErr("无状态文件 %s，先跑 candidate", *statePath)
+			}
+			if err := m.Retire(*reason, at); err != nil {
+				return err
+			}
+		case "status":
+			statusOnly = true
+			if m == nil {
+				statusEmpty = true
+				return nil
+			}
+			finalState = m.Export()
+			return nil
+		default:
+			return usageErr("未知 -action %q（candidate|approve|confirm-promote|observe|retrain|rollback|retire|status）", *action)
+		}
+
+		// 先落盘后输出 side-effect 请求：写盘失败严禁向 stdout 发出 promote/rollback 请求。
+		st := m.Export()
+		if err := release.WriteMachineState(*statePath, st); err != nil {
+			return err
+		}
+		finalState = st
+		relID = m.ReleaseID
+		return nil
+	}); err != nil {
 		return err
 	}
-	if !controlJSONOutput {
-		fmt.Printf("release %s → %s（状态已写 %s）\n", m.ReleaseID, st.State, *statePath)
+
+	if statusOnly {
+		if statusEmpty {
+			if controlJSONOutput {
+				printJSON("release_state", map[string]any{
+					"state":      "uninitialized",
+					"state_path": *statePath,
+				})
+			} else {
+				fmt.Printf("无状态文件 %s（exploratory 之前）\n", *statePath)
+			}
+			return nil
+		}
+		printJSON("release_state", finalState)
+		return nil
+	}
+	if promoteReq != nil {
+		printJSON("promote_request", *promoteReq)
+	}
+	if rollbackReq != nil {
+		printJSON("rollback_request", *rollbackReq)
+	}
+	if controlJSONOutput && promoteReq == nil && rollbackReq == nil {
+		printJSON("release_state", finalState)
+	} else if !controlJSONOutput {
+		fmt.Printf("release %s → %s（状态已写 %s）\n", relID, finalState.State, *statePath)
 	}
 	return nil
 }

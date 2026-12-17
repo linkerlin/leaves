@@ -1,6 +1,10 @@
 package explain
 
-import "github.com/linkerlin/leaves/v2/tree"
+import (
+	"strconv"
+
+	"github.com/linkerlin/leaves/v2/tree"
+)
 
 // ImportanceType 特征重要性类型。
 type ImportanceType int
@@ -106,20 +110,5 @@ func featureNameOrDefault(names []string, i int) string {
 	if i < len(names) && names[i] != "" {
 		return names[i]
 	}
-	return "f" + itoa(i)
-}
-
-func itoa(i int) string {
-	if i == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	pos := len(buf)
-	n := i
-	for n > 0 {
-		pos--
-		buf[pos] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[pos:])
+	return "f" + strconv.Itoa(i)
 }

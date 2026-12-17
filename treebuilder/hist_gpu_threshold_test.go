@@ -30,13 +30,13 @@ func TestFilterGPUHistFeatsDepth(t *testing.T) {
 		AccelMode:     AccelModeWebGPU,
 	}
 	feats := []int{0, 1, 2, 3}
-	if got := filterGPUHistFeats(feats, idx, 0, cfg); len(got) != 0 {
+	if got := filterGPUHistFeats(dm, feats, idx, 0, cfg); len(got) != 0 {
 		t.Fatalf("depth 0 needs 64 samples, got %d gpu feats", len(got))
 	}
-	if got := filterGPUHistFeats(feats, idx, 4, cfg); len(got) != 0 {
+	if got := filterGPUHistFeats(dm, feats, idx, 4, cfg); len(got) != 0 {
 		t.Fatalf("depth 4 needs 64 samples, got %d gpu feats", len(got))
 	}
-	if got := filterGPUHistFeats(feats, idx, 6, cfg); len(got) != len(feats) {
+	if got := filterGPUHistFeats(dm, feats, idx, 6, cfg); len(got) != len(feats) {
 		t.Fatalf("depth 6 with 40 samples: got %d gpu feats want %d", len(got), len(feats))
 	}
 	_ = grad

@@ -93,3 +93,29 @@ func TestTimeRangeOfEvents(t *testing.T) {
 		t.Fatalf("range wrong: %+v", r)
 	}
 }
+
+func TestSuggestTimeConfigSubMillisecondDistinctTimestamps(t *testing.T) {
+	base := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	events := make([]contract.InteractionEvent, 12)
+	for i := range events {
+		events[i] = contract.InteractionEvent{
+			EventID:    string(rune('a' + i)),
+			OccurredAt: base.Add(time.Duration(i*10) * time.Microsecond),
+			SubjectID:  "u1",
+			ItemID:     "i1",
+			EventType:  contract.EventClick,
+			Value:      1,
+		}
+	}
+	cfg, err := SuggestTimeConfig(events)
+	if err != nil {
+		t.Fatalf("SuggestTimeConfig sub-ms failed: %v", err)
+	}
+	tr, va, te, err := Split(events, cfg)
+	if err != nil {
+		t.Fatalf("Split failed: %v", err)
+	}
+	if len(tr) == 0 || len(va) == 0 || len(te) == 0 {
+		t.Fatalf("sub-ms split produced empty subset: train=%d val=%d test=%d (cfg=%+v)", len(tr), len(va), len(te), cfg)
+	}
+}

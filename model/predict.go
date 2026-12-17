@@ -2,7 +2,10 @@ package model
 
 import (
 	"fmt"
+	"runtime"
+	"sync"
 
+	"github.com/linkerlin/leaves/v2/internal/safemath"
 	"github.com/linkerlin/leaves/v2/predict"
 )
 
@@ -12,63 +15,197 @@ type marginEngine interface {
 	PredictMarginCSR(indptr []int, cols []int, vals []float64, predictions []float64, nEstimators int) error
 }
 
+// leafRangeEngine 支持指定 [beginEst, endEst) 迭代区间叶子索引预测的后端。
+type leafRangeEngine interface {
+	PredictLeafIndicesRangeDense(vals []float64, nrows, ncols int, predictions []float64, beginEst, endEst int) error
+	PredictLeafIndicesRangeCSR(indptr []int, cols []int, vals []float64, predictions []float64, beginEst, endEst int) error
+}
+
 // PredictWithRequest 按统一 Request 语义执行批量预测。
 func (e *Ensemble) PredictWithRequest(req predict.Request, out []float64) error {
+	s, err := e.acquire()
+	if err != nil {
+		return err
+	}
+	defer e.unpin(s)
+
+	eng := s.eng
 	nRows, nCols, err := matrixShape(req.Matrix)
 	if err != nil {
 		return err
 	}
 
-	nOut := e.NOutputGroups()
-	if req.Output == predict.OutputMargin {
-		nOut = e.NRawOutputGroups()
-	}
-	if len(out) < nOut*nRows {
-		return fmt.Errorf("output slice too short (need %d)", nOut*nRows)
-	}
-
-	nEst := nEstimatorsFromRequest(e, req)
-
 	if isContribOutput(req.Output) {
-		f := e.Forest()
+		var f *treeForestRef
+		if fs, ok := eng.(forestSource); ok && fs.Forest() != nil {
+			f = &treeForestRef{}
+		}
 		if f == nil {
 			return fmt.Errorf("output %d requires tree model", req.Output)
 		}
-		nGroups := e.NRawOutputGroups()
+		nGroups := eng.NRawOutputGroups()
 		if nGroups <= 0 {
 			nGroups = 1
 		}
-		nFeat := e.NFeatures()
-		need := contribOutputLen(nRows, nFeat, nGroups, req.Output)
+		nFeat := eng.NFeatures()
+		need, ok := contribOutputLen(nRows, nFeat, nGroups, req.Output)
+		if !ok {
+			return fmt.Errorf("contribution output dimensions overflow")
+		}
 		if len(out) < need {
 			return fmt.Errorf("output slice too short (need %d)", need)
 		}
-		return e.predictContrib(req, out, nRows, nFeat, nGroups)
+		return e.predictContribWithEngine(eng, req, out, nRows, nFeat, nGroups)
 	}
+
+	beginEst, endEst, nEst := iterBoundsFromRequest(eng, req)
 
 	switch req.Output {
 	case predict.OutputLeaf:
-		return e.predictLeaf(req, out, nRows, nCols, nEst)
+		nRaw := eng.NRawOutputGroups()
+		if nRaw <= 0 {
+			nRaw = 1
+		}
+		nEstOut := nEst
+		if nEstOut <= 0 {
+			nEstOut = eng.NEstimators()
+		}
+		stride, ok := safemath.CheckedMulInt(nRaw, nEstOut)
+		if !ok {
+			return fmt.Errorf("leaf stride overflow")
+		}
+		need, ok := safemath.CheckedMulInt(stride, nRows)
+		if !ok {
+			return fmt.Errorf("output dimensions overflow")
+		}
+		if len(out) < need {
+			return fmt.Errorf("output slice too short (need %d)", need)
+		}
+		return predictLeaf(eng, req, out, nRows, nCols, beginEst, endEst)
 	case predict.OutputMargin:
-		return e.predictMargin(req, out, nRows, nCols, nEst)
+		nOut := eng.NRawOutputGroups()
+		need, ok := safemath.CheckedMulInt(nOut, nRows)
+		if !ok {
+			return fmt.Errorf("output dimensions overflow")
+		}
+		if len(out) < need {
+			return fmt.Errorf("output slice too short (need %d)", need)
+		}
+		return predictMargin(eng, req, out, nRows, nCols, nEst)
 	default:
-		return e.predictValue(req, out, nRows, nCols, nEst)
+		if req.IterRange.Begin > 0 {
+			return fmt.Errorf("OutputValue does not support non-zero IterRange.Begin=%d", req.IterRange.Begin)
+		}
+		nOut := eng.NOutputGroups()
+		need, ok := safemath.CheckedMulInt(nOut, nRows)
+		if !ok {
+			return fmt.Errorf("output dimensions overflow")
+		}
+		if len(out) < need {
+			return fmt.Errorf("output slice too short (need %d)", need)
+		}
+		return predictValueWithEngine(eng, req, out, nRows, nCols, nEst)
 	}
 }
 
-func (e *Ensemble) predictValue(req predict.Request, out []float64, nRows, nCols, nEst int) error {
+type treeForestRef struct{}
+
+func predictValueWithEngine(eng predict.Engine, req predict.Request, out []float64, nRows, nCols, nEst int) error {
 	switch m := req.Matrix.(type) {
 	case predict.DenseMatrix:
-		return e.PredictDense(m.Values, nRows, nCols, out, nEst, 0)
+		if err := predictDenseDispatch(eng, m.Values, nRows, nCols, out, nEst, 0); err != nil {
+			return err
+		}
+		return nil
 	case predict.CSRMatrix:
-		return e.PredictCSR(m.Indptr, m.Cols, m.Values, out, nEst, 0)
+		return eng.PredictCSR(m.Indptr, m.Cols, m.Values, out, nEst)
 	default:
 		return fmt.Errorf("unsupported matrix kind")
 	}
 }
 
-func (e *Ensemble) predictMargin(req predict.Request, out []float64, nRows, nCols, nEst int) error {
-	me, ok := e.engine.(marginEngine)
+func predictDenseDispatch(eng predict.Engine, vals []float64, nrows, ncols int, predictions []float64, nEstimators, nThreads int) error {
+	nOut := eng.NOutputGroups()
+	nf := eng.NFeatures()
+	if nrows < 0 {
+		return fmt.Errorf("invalid nrows %d", nrows)
+	}
+	if ncols <= 0 || nf > ncols {
+		return fmt.Errorf("incorrect number of columns")
+	}
+	needVals, ok := safemath.CheckedMulInt(nrows, ncols)
+	if !ok {
+		return fmt.Errorf("matrix dimensions overflow (%d * %d)", nrows, ncols)
+	}
+	if len(vals) < needVals {
+		return fmt.Errorf("vals slice too short (need at least %d)", needVals)
+	}
+	needPreds, ok := safemath.CheckedMulInt(nOut, nrows)
+	if !ok {
+		return fmt.Errorf("output dimensions overflow (%d * %d)", nOut, nrows)
+	}
+	if len(predictions) < needPreds {
+		return fmt.Errorf("predictions slice too short (need at least %d)", needPreds)
+	}
+	if nrows == 0 {
+		return nil
+	}
+	if bp, ok := eng.(batchPreferredEngine); ok && bp.PreferBatchDispatch() {
+		return eng.PredictDense(vals, nrows, ncols, predictions, nEstimators)
+	}
+	if nrows <= BatchSize || nThreads <= 1 {
+		return eng.PredictDense(vals, nrows, ncols, predictions, nEstimators)
+	}
+	maxProcs := runtime.GOMAXPROCS(0)
+	if nThreads > maxProcs {
+		nThreads = maxProcs
+	}
+	nBatches := (nrows + BatchSize - 1) / BatchSize
+	if nThreads > nBatches {
+		nThreads = nBatches
+	}
+	if nThreads <= 1 {
+		return eng.PredictDense(vals, nrows, ncols, predictions, nEstimators)
+	}
+	chunk := (nrows + nThreads - 1) / nThreads
+	var (
+		wg      sync.WaitGroup
+		errMu   sync.Mutex
+		firstEr error
+	)
+	for start := 0; start < nrows; start += chunk {
+		end := start + chunk
+		if end > nrows {
+			end = nrows
+		}
+		wg.Add(1)
+		sRow, eRow := start, end
+		go func() {
+			defer wg.Done()
+			if err := eng.PredictDense(
+				vals[sRow*ncols:eRow*ncols],
+				eRow-sRow,
+				ncols,
+				predictions[sRow*nOut:eRow*nOut],
+				nEstimators,
+			); err != nil {
+				errMu.Lock()
+				if firstEr == nil {
+					firstEr = err
+				}
+				errMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return firstEr
+}
+
+func predictMargin(eng predict.Engine, req predict.Request, out []float64, nRows, nCols, nEst int) error {
+	if req.IterRange.Begin > 0 {
+		return fmt.Errorf("OutputMargin does not support non-zero IterRange.Begin=%d", req.IterRange.Begin)
+	}
+	me, ok := eng.(marginEngine)
 	if !ok {
 		return fmt.Errorf("engine does not support margin prediction")
 	}
@@ -82,12 +219,25 @@ func (e *Ensemble) predictMargin(req predict.Request, out []float64, nRows, nCol
 	}
 }
 
-func (e *Ensemble) predictLeaf(req predict.Request, out []float64, nRows, nCols, nEst int) error {
+func predictLeaf(eng predict.Engine, req predict.Request, out []float64, nRows, nCols, beginEst, endEst int) error {
+	if lre, ok := eng.(leafRangeEngine); ok {
+		switch m := req.Matrix.(type) {
+		case predict.DenseMatrix:
+			return lre.PredictLeafIndicesRangeDense(m.Values, nRows, nCols, out, beginEst, endEst)
+		case predict.CSRMatrix:
+			return lre.PredictLeafIndicesRangeCSR(m.Indptr, m.Cols, m.Values, out, beginEst, endEst)
+		default:
+			return fmt.Errorf("unsupported matrix kind")
+		}
+	}
+	if beginEst > 0 || (endEst > 0 && endEst < eng.NEstimators()) {
+		return fmt.Errorf("engine does not support partial IterRange for leaf indices")
+	}
 	switch m := req.Matrix.(type) {
 	case predict.DenseMatrix:
-		return e.engine.PredictLeafIndicesDense(m.Values, nRows, nCols, out)
+		return eng.PredictLeafIndicesDense(m.Values, nRows, nCols, out)
 	case predict.CSRMatrix:
-		return e.engine.PredictLeafIndicesCSR(m.Indptr, m.Cols, m.Values, out)
+		return eng.PredictLeafIndicesCSR(m.Indptr, m.Cols, m.Values, out)
 	default:
 		return fmt.Errorf("unsupported matrix kind")
 	}
@@ -121,12 +271,28 @@ func eColsFromCSR(m predict.CSRMatrix) int {
 	return maxCol
 }
 
-func nEstimatorsFromRequest(e *Ensemble, req predict.Request) int {
+func iterBoundsFromRequest(eng predict.Engine, req predict.Request) (beginEst, endEst, nEst int) {
+	total := eng.NEstimators()
 	if req.NEstimators > 0 {
-		return req.NEstimators
+		n := req.NEstimators
+		if n > total {
+			n = total
+		}
+		return 0, n, n
 	}
 	if req.IterRange.End > req.IterRange.Begin {
-		return req.IterRange.End - req.IterRange.Begin
+		b := req.IterRange.Begin
+		if b < 0 {
+			b = 0
+		}
+		end := req.IterRange.End
+		if end > total {
+			end = total
+		}
+		if b >= end {
+			return b, b, 0
+		}
+		return b, end, end - b
 	}
-	return 0
+	return 0, total, 0
 }
